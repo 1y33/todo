@@ -248,9 +248,11 @@ fn parse_on_off(v: &str) -> Option<bool> {
     }
 }
 
+type ItemFields = (String, Option<String>, Option<String>);
+
 /// Strip supported trailing metadata comments (`<!-- due: ... -->`, `<!-- done: ... -->`).
 /// Anything else (including unknown comments) stays part of the text.
-fn split_meta(s: &str) -> (String, Option<String>, Option<String>) {
+fn split_meta(s: &str) -> Result<ItemFields, &'static str> {
     let mut due = None;
     let mut done_at = None;
     let mut end = s.len();
@@ -271,16 +273,20 @@ fn split_meta(s: &str) -> (String, Option<String>, Option<String>) {
         }
         let inner = candidate[start + 4..candidate.len() - 3].trim();
         if let Some(v) = inner.strip_prefix("due:") {
-            due = Some(v.trim().to_string());
+            if due.replace(v.trim().to_string()).is_some() {
+                return Err("duplicate due");
+            }
         } else if let Some(v) = inner.strip_prefix("done:") {
-            done_at = Some(v.trim().to_string());
+            if done_at.replace(v.trim().to_string()).is_some() {
+                return Err("duplicate done");
+            }
         } else {
             end = candidate.len();
             break;
         }
         end = start;
     }
-    (s[..end].trim().to_string(), due, done_at)
+    Ok((s[..end].trim().to_string(), due, done_at))
 }
 
 /// Build a tree from flat (depth, item) pairs using an ancestor stack.
@@ -312,22 +318,33 @@ pub fn parse_list(src: &str) -> Result<List, String> {
     let mut list = List::default();
     let mut flat: Vec<(usize, Item)> = Vec::new();
     let mut last_depth: Option<usize> = None;
+    let mut seen_folder = false;
     for (n, line) in src.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let t = line.trim_start();
         if let Some(v) = folder_meta(t) {
+            if seen_folder {
+                return Err(format!("line {}: duplicate folder", n + 1));
+            }
+            seen_folder = true;
             list.folder = v;
             continue;
         }
         if let Some(v) = meta_line(t, "log") {
+            if list.log.is_some() {
+                return Err(format!("line {}: duplicate log", n + 1));
+            }
             list.log = Some(
                 parse_on_off(&v).ok_or_else(|| format!("line {}: log must be on or off", n + 1))?,
             );
             continue;
         }
         if let Some(v) = meta_line(t, "sync") {
+            if list.sync.is_some() {
+                return Err(format!("line {}: duplicate sync", n + 1));
+            }
             list.sync = Some(
                 parse_on_off(&v)
                     .ok_or_else(|| format!("line {}: sync must be on or off", n + 1))?,
@@ -359,7 +376,7 @@ pub fn parse_list(src: &str) -> Result<List, String> {
         } else {
             return Err(format!("line {}: unexpected line: {line}", n + 1));
         };
-        let (text, due, done_at) = split_meta(rest);
+        let (text, due, done_at) = split_meta(rest).map_err(|e| format!("line {}: {e}", n + 1))?;
         if text.is_empty() {
             return Err(format!("line {}: empty item text", n + 1));
         }
@@ -568,15 +585,22 @@ impl Store {
     /// folders that slug the same get a hash-suffixed file for the second one.
     pub fn file_for(&self, folder: &str) -> PathBuf {
         let s = slug(folder);
-        if !s.is_empty() {
-            let legacy = self.dir.join(format!("{s}.md"));
-            if !legacy.exists() || self.folder_at(&legacy).is_none_or(|f| f == folder) {
+        let stem = if s.is_empty() { "p" } else { s.as_str() };
+        let hashed = self
+            .dir
+            .join(format!("{stem}-{:016x}.md", hash_folder(folder)));
+        if s.is_empty() {
+            return hashed;
+        }
+        let legacy = self.dir.join(format!("{s}.md"));
+        if legacy.exists() {
+            if self.folder_at(&legacy).is_none_or(|f| f == folder) {
                 return legacy;
             }
+        } else if !hashed.exists() {
+            return legacy;
         }
-        let stem = if s.is_empty() { "p" } else { s.as_str() };
-        self.dir
-            .join(format!("{stem}-{:016x}.md", hash_folder(folder)))
+        hashed
     }
 
     fn folder_at(&self, path: &Path) -> Option<String> {
@@ -721,18 +745,18 @@ mod tests {
 
     #[test]
     fn metadata_only_at_the_end_and_unknown_comments_stay() {
-        let (text, due, done) = split_meta("ship it <!-- due: 2026-01-02 -->");
+        let (text, due, done) = split_meta("ship it <!-- due: 2026-01-02 -->").unwrap();
         assert_eq!(
             (text.as_str(), due.as_deref(), done),
             ("ship it", Some("2026-01-02"), None)
         );
-        let (text, due, done) = split_meta("a <!-- keep me -->");
+        let (text, due, done) = split_meta("a <!-- keep me -->").unwrap();
         assert_eq!(text, "a <!-- keep me -->");
         assert!(due.is_none() && done.is_none());
-        let (text, due, done) = split_meta("weird <!-- b --> text");
+        let (text, due, done) = split_meta("weird <!-- b --> text").unwrap();
         assert_eq!(text, "weird <!-- b --> text");
         assert!(due.is_none() && done.is_none());
-        let (text, due, done) = split_meta("x <!-- due: D --> <!-- done: T -->");
+        let (text, due, done) = split_meta("x <!-- due: D --> <!-- done: T -->").unwrap();
         assert_eq!(
             (text.as_str(), due.as_deref(), done.as_deref()),
             ("x", Some("D"), Some("T"))
@@ -871,10 +895,10 @@ mod tests {
 
     #[test]
     fn overlapping_delimiters_do_not_panic_and_roundtrip() {
-        let (text, due, done) = split_meta("text <!-->");
+        let (text, due, done) = split_meta("text <!-->").unwrap();
         assert_eq!(text, "text <!-->");
         assert!(due.is_none() && done.is_none());
-        let (text, _, _) = split_meta("<!-->");
+        let (text, _, _) = split_meta("<!-->").unwrap();
         assert_eq!(text, "<!-->");
         let src = "<!-- folder: /p -->\n- [ ] weird <!-->\n";
         let l = parse_list(src).unwrap();

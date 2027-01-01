@@ -859,6 +859,13 @@ fn slug_colliding_folders_are_separate_lists() {
         .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
         .collect();
     assert_eq!(files.len(), 2, "files: {files:?}");
+
+    // Removing the original list must not orphan the hash-suffixed one.
+    fs::remove_file(sb.list_file(&a)).unwrap();
+    assert_eq!(sb.ok(&b, &["list"]), lb);
+    sb.ok(&b, &["add", "another"]);
+    assert!(sb.ok(&b, &["list"]).contains("2. [ ] another"));
+    assert!(!sb.list_file(&a).exists());
 }
 
 #[test]
@@ -872,6 +879,11 @@ fn malformed_indentation_and_metadata_are_rejected() {
         "<!-- folder: <p> -->\n- [ ] a\n - [ ] one space\n",
         "<!-- folder: <p> -->\n- [ ] a\n    - [ ] skipped\n",
         "<!-- folder: <p> -->\n<!-- log: maybe -->\n- [ ] a\n",
+        "<!-- folder: <p> -->\n<!-- folder: <p> -->\n",
+        "<!-- log: on -->\n<!-- log: off -->\n",
+        "<!-- sync: on -->\n<!-- sync: on -->\n",
+        "- [ ] a <!-- due: today --> <!-- due: tomorrow -->\n",
+        "- [x] a <!-- done: noon --> <!-- done: later -->\n",
     ] {
         let text = body.replace("<p>", &p.to_string_lossy());
         fs::write(&file, &text).unwrap();
