@@ -1,0 +1,17 @@
+[package]
+name = "todo"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, nested, agent-aware to-do lists in plain text"
+license = "MIT"
+authors = ["1y33 <catalin.milu.2004@gmail.com>"]
+
+[dependencies]
+# none: std only keeps builds instant and the binary tiny
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
