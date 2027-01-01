@@ -1,10 +1,13 @@
 mod agent;
 mod store;
+mod util;
 
 use std::env;
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
 use std::process::ExitCode;
 
-use store::{Item, List, Store};
+use store::{Item, Store};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -35,16 +38,14 @@ Lists are plain text at ~/.local/share/todo/lists/<slug>.md.
 ";
 
 fn main() -> ExitCode {
-    // Die quietly on a closed pipe (e.g. `todo all | head`) instead of panicking.
-    #[cfg(unix)]
-    unsafe {
-        unsafe extern "C" {
-            fn signal(sig: i32, handler: usize) -> usize;
-        }
-        signal(13 /* SIGPIPE */, 0 /* SIG_DFL */);
-    }
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(out) => match emit(&out) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("todo: {e}");
+                ExitCode::from(1)
+            }
+        },
         Err(msg) => {
             eprintln!("todo: {msg}");
             ExitCode::from(1)
@@ -52,8 +53,30 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
+/// Write the whole output at once; a closed pipe (e.g. `todo all | head`) is a
+/// normal way to stop, not an error.
+fn emit(s: &str) -> io::Result<()> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let mut out = io::stdout().lock();
+    match out.write_all(s.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
+fn run() -> Result<String, String> {
     let mut args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(HELP.to_string());
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-V") | Some("--version")
+    ) {
+        return Ok(format!("todo {VERSION}\n"));
+    }
     let mut project: Option<String> = None;
     if matches!(
         args.first().map(String::as_str),
@@ -67,117 +90,136 @@ fn run() -> Result<(), String> {
     }
     let cmd = args.first().cloned().unwrap_or_else(|| "list".into());
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let p = project.as_deref();
 
     match cmd.as_str() {
-        "list" | "ls" => cmd_list(&project),
-        "all" => cmd_all(),
-        "add" => cmd_add(&project, rest),
-        "done" | "check" => cmd_done(&project, rest, true),
-        "undo" | "uncheck" => cmd_done(&project, rest, false),
-        "edit" | "reword" => cmd_edit(&project, rest),
-        "move" | "mv" => cmd_move(&project, rest),
-        "rm" | "delete" => cmd_rm(&project, rest),
-        "clear" => cmd_clear(&project),
-        "log" => cmd_log(&project, rest),
-        "path" => cmd_path(&project),
+        "list" | "ls" => cmd_list(p, rest),
+        "all" => cmd_all(rest),
+        "add" => cmd_add(p, rest),
+        "done" | "check" => cmd_done(p, rest, true),
+        "undo" | "uncheck" => cmd_done(p, rest, false),
+        "edit" | "reword" => cmd_edit(p, rest),
+        "move" | "mv" => cmd_move(p, rest),
+        "rm" | "delete" => cmd_rm(p, rest),
+        "clear" => cmd_clear(p, rest),
+        "log" => cmd_log(p, rest),
+        "path" => cmd_path(p, rest),
         "rule" => {
-            println!("{}", agent::RULE);
-            Ok(())
+            no_args(rest, "todo rule")?;
+            Ok(format!("{}\n", agent::RULE))
         }
         "hook" => {
-            if let Some(msg) = agent::hook_reminder() {
-                println!("{msg}");
-            }
-            Ok(())
+            no_args(rest, "todo hook")?;
+            Ok(agent::hook_reminder()
+                .map(|m| format!("{m}\n"))
+                .unwrap_or_default())
         }
         "setup" | "install" => cmd_setup(rest),
-        "help" | "-h" | "--help" => {
-            print!("{HELP}");
-            Ok(())
-        }
-        "version" | "-V" | "--version" => {
-            println!("todo {VERSION}");
-            Ok(())
-        }
+        "version" => Ok(format!("todo {VERSION}\n")),
         other => Err(format!("unknown command \"{other}\"; run `todo --help`")),
     }
 }
 
 // --- helpers ---------------------------------------------------------------
 
-fn with_list(project: &Option<String>) -> Result<(Store, List), String> {
-    let folder = store::resolve_folder(project.as_deref());
-    let store = Store::new();
-    let list = store.load(&folder);
-    Ok((store, list))
+fn no_args(rest: &[String], usage: &str) -> Result<(), String> {
+    if rest.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("usage: {usage}"))
+    }
 }
 
-fn save(store: &Store, list: &List) -> Result<(), String> {
-    store
-        .save(list)
-        .map_err(|e| format!("could not save list: {e}"))
+fn open(project: Option<&str>) -> Result<(Store, String), String> {
+    Ok((Store::new(), store::resolve_folder(project)?))
 }
 
-fn find(list: &List, key: &str) -> Result<Vec<usize>, String> {
-    store::resolve(&list.items, key).ok_or_else(|| format!("No item \"{key}\""))
+fn next_value(rest: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    match rest.get(*i) {
+        Some(v) if !v.is_empty() => Ok(v.clone()),
+        _ => Err(format!("{flag} needs a value")),
+    }
 }
 
-fn print_items(items: &[Item], prefix: &str, depth: usize) {
+fn non_empty(v: &str, flag: &str) -> Result<String, String> {
+    if v.is_empty() {
+        Err(format!("{flag} needs a value"))
+    } else {
+        Ok(v.to_string())
+    }
+}
+
+fn set_once(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{flag} given twice"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn render_items(items: &[Item], prefix: &str, depth: usize, out: &mut String) {
     for (i, it) in items.iter().enumerate() {
         let num = if prefix.is_empty() {
             format!("{}", i + 1)
         } else {
             format!("{prefix}.{}", i + 1)
         };
-        let box_ = if it.done { 'x' } else { ' ' };
-        let mut meta = String::new();
-        if let Some(d) = &it.due {
-            meta.push_str(&format!("  (due {d})"));
-        }
-        if let Some(d) = &it.done_at {
-            meta.push_str(&format!("  (done {d})"));
-        }
         let label = if depth == 0 {
             format!("{num}. ")
         } else {
             format!("{num} ")
         };
-        println!(
-            "{}{label}[{box_}] {}{meta}",
+        let box_ = if it.done { 'x' } else { ' ' };
+        let _ = write!(
+            out,
+            "{}{label}[{box_}] {}",
             store::INDENT.repeat(depth),
             it.text
         );
-        print_items(&it.children, &num, depth + 1);
+        if let Some(d) = &it.due {
+            let _ = write!(out, "  (due {d})");
+        }
+        if let Some(d) = &it.done_at {
+            let _ = write!(out, "  (done {d})");
+        }
+        out.push('\n');
+        render_items(&it.children, &num, depth + 1, out);
     }
 }
 
 // --- commands --------------------------------------------------------------
 
-fn cmd_list(project: &Option<String>) -> Result<(), String> {
-    let (_, list) = with_list(project)?;
+fn cmd_list(project: Option<&str>, rest: &[String]) -> Result<String, String> {
+    no_args(rest, "todo list")?;
+    let (store, folder) = open(project)?;
+    let list = store.load(&folder)?;
+    let mut out = String::new();
     if list.items.is_empty() {
-        println!("No to-dos for {}", store::tilde(&list.folder));
+        let _ = writeln!(out, "No to-dos for {}", store::tilde(&list.folder));
     } else {
-        print_items(&list.items, "", 0);
+        render_items(&list.items, "", 0, &mut out);
     }
-    Ok(())
+    Ok(out)
 }
 
-fn cmd_all() -> Result<(), String> {
-    let store = Store::new();
-    let lists = store.all();
+fn cmd_all(rest: &[String]) -> Result<String, String> {
+    no_args(rest, "todo all")?;
+    let lists = Store::new().all()?;
+    let mut out = String::new();
     if lists.is_empty() {
-        println!("No to-dos anywhere");
+        out.push_str("No to-dos anywhere\n");
     }
     for l in lists {
-        println!("{}", store::tilde(&l.folder));
-        print_items(&l.items, "", 1);
+        let _ = writeln!(out, "{}", store::tilde(&l.folder));
+        render_items(&l.items, "", 1, &mut out);
     }
-    Ok(())
+    Ok(out)
 }
 
-fn cmd_add(project: &Option<String>, rest: &[String]) -> Result<(), String> {
-    let mut text_parts: Vec<String> = Vec::new();
+fn cmd_add(project: Option<&str>, rest: &[String]) -> Result<String, String> {
+    const USAGE: &str = "usage: todo add [--due WHEN] [-u N] <text>";
+    let mut words: Vec<String> = Vec::new();
     let mut due: Option<String> = None;
     let mut under: Option<String> = None;
     let mut i = 0;
@@ -185,236 +227,302 @@ fn cmd_add(project: &Option<String>, rest: &[String]) -> Result<(), String> {
         let a = rest[i].as_str();
         match a {
             "--due" => {
-                i += 1;
-                due = Some(rest.get(i).ok_or("--due needs a value")?.clone());
+                let v = next_value(rest, &mut i, "--due")?;
+                set_once(&mut due, v, "--due")?;
             }
             "-u" | "--under" => {
-                i += 1;
-                under = Some(rest.get(i).ok_or("-u needs an item number")?.clone());
+                let v = next_value(rest, &mut i, a)?;
+                set_once(&mut under, v, a)?;
             }
             "--" => {
-                text_parts.extend(rest[i + 1..].iter().cloned());
+                words.extend(rest[i + 1..].iter().cloned());
                 break;
             }
-            _ if a.starts_with("--due=") => due = Some(a["--due=".len()..].to_string()),
-            _ if a.starts_with("--under=") => under = Some(a["--under=".len()..].to_string()),
-            _ => text_parts.push(rest[i].clone()),
+            _ if a.starts_with("--due=") => {
+                let v = non_empty(&a["--due=".len()..], "--due")?;
+                set_once(&mut due, v, "--due")?;
+            }
+            _ if a.starts_with("--under=") => {
+                let v = non_empty(&a["--under=".len()..], "--under")?;
+                set_once(&mut under, v, "--under")?;
+            }
+            _ if a.starts_with('-') && a.len() > 1 => {
+                return Err(format!(
+                    "unknown flag \"{a}\" (use -- before text that starts with -)"
+                ));
+            }
+            _ => words.push(rest[i].clone()),
         }
         i += 1;
     }
-    let text = text_parts.join(" ").trim().to_string();
+    let text = words.join(" ").trim().to_string();
     if text.is_empty() {
-        return Err("usage: todo add [--due WHEN] [-u N] <text>".into());
+        return Err(USAGE.into());
     }
-    let (store, mut list) = with_list(project)?;
-    let item = Item {
-        text: text.clone(),
-        due,
-        ..Default::default()
-    };
-    let msg = match under {
-        Some(key) => {
-            let path = find(&list, &key)?;
-            let parent_num = store::number(&path);
-            store::get_mut(&mut list.items, &path)
-                .ok_or_else(|| format!("No item \"{key}\""))?
-                .children
-                .push(item);
-            format!("Added under {parent_num}: {text}")
+    let (store, folder) = open(project)?;
+    store.update(&folder, |list| {
+        let item = Item {
+            text: text.clone(),
+            due: due.clone(),
+            ..Default::default()
+        };
+        match &under {
+            Some(key) => {
+                let path = store::locate(&list.items, key)?;
+                let parent_num = store::number(&path);
+                let parent = store::get_mut(&mut list.items, &path)
+                    .ok_or_else(|| format!("No item \"{key}\""))?;
+                let idx = parent.children.len() + 1;
+                parent.children.push(item);
+                Ok(format!(
+                    "Added under {parent_num}: {text} ({parent_num}.{idx})\n"
+                ))
+            }
+            None => {
+                list.items.push(item);
+                Ok(format!("Added {}: {text}\n", list.items.len()))
+            }
         }
-        None => {
-            list.items.push(item);
-            format!("Added: {text}")
-        }
-    };
-    save(&store, &list)?;
-    println!("{msg}");
-    Ok(())
+    })
 }
 
-fn cmd_done(project: &Option<String>, rest: &[String], on: bool) -> Result<(), String> {
-    let key = rest
-        .first()
-        .ok_or_else(|| format!("usage: todo {} <n|text>", if on { "done" } else { "undo" }))?;
-    let (store, mut list) = with_list(project)?;
-    let path = find(&list, key)?;
-    let num = store::number(&path);
-    let it = store::get_mut(&mut list.items, &path).ok_or_else(|| format!("No item \"{key}\""))?;
-    let text = it.text.clone();
-    if on {
-        if !it.done {
-            it.done = true;
-            it.done_at = Some(agent::now());
+fn cmd_done(project: Option<&str>, rest: &[String], on: bool) -> Result<String, String> {
+    let verb = if on { "done" } else { "undo" };
+    let [key] = rest else {
+        return Err(format!("usage: todo {verb} <n|text>"));
+    };
+    let (store, folder) = open(project)?;
+    store.update(&folder, |list| {
+        let path = store::locate(&list.items, key)?;
+        let num = store::number(&path);
+        let it =
+            store::get_mut(&mut list.items, &path).ok_or_else(|| format!("No item \"{key}\""))?;
+        let text = it.text.clone();
+        if on {
+            if !it.done {
+                it.done = true;
+                it.done_at = Some(util::now());
+            }
+        } else {
+            it.done = false;
+            it.done_at = None;
         }
-    } else {
-        it.done = false;
-        it.done_at = None;
-    }
-    save(&store, &list)?;
-    println!("{} {num}: {text}", if on { "Done" } else { "Reopened" });
-    Ok(())
+        Ok(format!(
+            "{} {num}: {text}\n",
+            if on { "Done" } else { "Reopened" }
+        ))
+    })
 }
 
-fn cmd_edit(project: &Option<String>, rest: &[String]) -> Result<(), String> {
-    let key = rest.first().ok_or("usage: todo edit <n|text> <new text>")?;
-    let new_text = rest[1..].join(" ").trim().to_string();
+fn cmd_edit(project: Option<&str>, rest: &[String]) -> Result<String, String> {
+    let (key, words) = rest
+        .split_first()
+        .ok_or("usage: todo edit <n|text> <new text>")?;
+    let new_text = words.join(" ").trim().to_string();
     if new_text.is_empty() {
         return Err("usage: todo edit <n|text> <new text>".into());
     }
-    let (store, mut list) = with_list(project)?;
-    let path = find(&list, key)?;
-    let num = store::number(&path);
-    store::get_mut(&mut list.items, &path)
-        .ok_or_else(|| format!("No item \"{key}\""))?
-        .text = new_text.clone();
-    save(&store, &list)?;
-    println!("Now {num}: {new_text}");
-    Ok(())
+    let (store, folder) = open(project)?;
+    store.update(&folder, |list| {
+        let path = store::locate(&list.items, key)?;
+        let num = store::number(&path);
+        store::get_mut(&mut list.items, &path)
+            .ok_or_else(|| format!("No item \"{key}\""))?
+            .text = new_text.clone();
+        Ok(format!("Now {num}: {new_text}\n"))
+    })
 }
 
-fn cmd_move(project: &Option<String>, rest: &[String]) -> Result<(), String> {
+fn cmd_move(project: Option<&str>, rest: &[String]) -> Result<String, String> {
+    const USAGE: &str = "usage: todo move <n> (--under <m> | --root)";
     let mut key: Option<String> = None;
     let mut under: Option<String> = None;
     let mut root = false;
     let mut i = 0;
     while i < rest.len() {
-        match rest[i].as_str() {
+        let a = rest[i].as_str();
+        match a {
             "-u" | "--under" => {
-                i += 1;
-                under = Some(rest.get(i).ok_or("-u needs an item number")?.clone());
+                if root {
+                    return Err(USAGE.into());
+                }
+                let v = next_value(rest, &mut i, a)?;
+                set_once(&mut under, v, a)?;
             }
-            "--root" => root = true,
-            _ if rest[i].starts_with("--under=") => {
-                under = Some(rest[i]["--under=".len()..].to_string())
+            "--root" => {
+                if root || under.is_some() {
+                    return Err(USAGE.into());
+                }
+                root = true;
+            }
+            _ if a.starts_with("--under=") => {
+                if root {
+                    return Err(USAGE.into());
+                }
+                let v = non_empty(&a["--under=".len()..], "--under")?;
+                set_once(&mut under, v, "--under")?;
+            }
+            _ if a.starts_with('-') && a.len() > 1 => {
+                return Err(format!("unknown flag \"{a}\""));
             }
             other => {
-                if key.is_none() {
-                    key = Some(other.to_string());
-                } else {
-                    return Err("usage: todo move <n> (--under <m> | --root)".into());
+                if key.is_some() {
+                    return Err(USAGE.into());
                 }
+                key = Some(other.to_string());
             }
         }
         i += 1;
     }
-    let key = key.ok_or("usage: todo move <n> (--under <m> | --root)")?;
+    let key = key.ok_or(USAGE)?;
     if !root && under.is_none() {
-        return Err("usage: todo move <n> (--under <m> | --root)".into());
+        return Err(USAGE.into());
     }
-    let (store, mut list) = with_list(project)?;
-    let path = find(&list, &key)?;
-    let mut tpath = None;
-    if let Some(target) = &under {
-        let tp = find(&list, target)?;
-        if tp.len() >= path.len() && tp[..path.len()] == path[..] {
-            return Err("Cannot move an item under itself".into());
-        }
-        tpath = Some(tp);
-    }
-    let removed =
-        store::remove(&mut list.items, &path).ok_or_else(|| format!("No item \"{key}\""))?;
-    let text = removed.text.clone();
-    if root {
-        list.items.push(removed);
-        save(&store, &list)?;
-        println!("Moved to top level: {text}");
-        return Ok(());
-    }
-    let mut tp = tpath.unwrap();
-    let common = tp.iter().zip(&path).take_while(|(a, b)| a == b).count();
-    if common < path.len() && tp[..common] == path[..common] && tp[common] > path[common] {
-        tp[common] -= 1;
-    }
-    let parent_num = store::number(&tp);
-    store::get_mut(&mut list.items, &tp)
-        .ok_or("Target moved away")?
-        .children
-        .push(removed);
-    save(&store, &list)?;
-    println!("Moved under {parent_num}: {text}");
-    Ok(())
+    let (store, folder) = open(project)?;
+    store.update(&folder, |list| {
+        let from = store::locate(&list.items, &key)?;
+        let dest = match &under {
+            Some(target) => Some(store::locate(&list.items, target)?),
+            None => None,
+        };
+        let moved = store::move_item(&mut list.items, &from, dest.as_deref())?;
+        Ok(match moved.under {
+            Some(num) => format!("Moved under {num}: {}\n", moved.text),
+            None => format!("Moved to top level: {}\n", moved.text),
+        })
+    })
 }
 
-fn cmd_rm(project: &Option<String>, rest: &[String]) -> Result<(), String> {
-    let key = rest.first().ok_or("usage: todo rm <n|text>")?;
-    let (store, mut list) = with_list(project)?;
-    let path = find(&list, key)?;
-    let num = store::number(&path);
-    let removed =
-        store::remove(&mut list.items, &path).ok_or_else(|| format!("No item \"{key}\""))?;
-    save(&store, &list)?;
-    println!("Removed {num}: {}", removed.text);
-    Ok(())
+fn cmd_rm(project: Option<&str>, rest: &[String]) -> Result<String, String> {
+    let [key] = rest else {
+        return Err("usage: todo rm <n|text>".into());
+    };
+    let (store, folder) = open(project)?;
+    store.update(&folder, |list| {
+        let path = store::locate(&list.items, key)?;
+        let num = store::number(&path);
+        let removed =
+            store::remove(&mut list.items, &path).ok_or_else(|| format!("No item \"{key}\""))?;
+        Ok(format!("Removed {num}: {}\n", removed.text))
+    })
 }
 
-fn cmd_clear(project: &Option<String>) -> Result<(), String> {
-    let (store, mut list) = with_list(project)?;
-    let n = store::clear_done(&mut list.items);
-    if n == 0 {
-        println!("Nothing finished");
+fn cmd_clear(project: Option<&str>, rest: &[String]) -> Result<String, String> {
+    no_args(rest, "todo clear")?;
+    let (store, folder) = open(project)?;
+    let n = store.update(&folder, |list| Ok(store::clear_done(&mut list.items)))?;
+    Ok(if n == 0 {
+        "Nothing finished\n".to_string()
     } else {
-        save(&store, &list)?;
-        println!("Cleared {n} finished item{}", if n == 1 { "" } else { "s" });
-    }
-    Ok(())
+        format!(
+            "Cleared {n} finished item{}\n",
+            if n == 1 { "" } else { "s" }
+        )
+    })
 }
 
-fn cmd_log(project: &Option<String>, rest: &[String]) -> Result<(), String> {
-    let (store, mut list) = with_list(project)?;
-    match rest.first().map(String::as_str) {
-        None => {
-            println!(
-                "Request logging: {} ({})",
+fn cmd_log(project: Option<&str>, rest: &[String]) -> Result<String, String> {
+    let (store, folder) = open(project)?;
+    match rest {
+        [] => {
+            let list = store.load(&folder)?;
+            Ok(format!(
+                "Request logging: {} ({})\n",
                 if list.logging() { "on" } else { "off" },
                 store::tilde(&list.folder)
-            );
+            ))
         }
-        Some(v @ ("on" | "off")) => {
-            list.log = Some(v == "on");
-            save(&store, &list)?;
-            println!("Request logging: {v} ({})", store::tilde(&list.folder));
+        [v] if v == "on" || v == "off" => {
+            let on = v == "on";
+            store.update(&folder, |list| {
+                list.log = Some(on);
+                Ok(())
+            })?;
+            Ok(format!(
+                "Request logging: {v} ({})\n",
+                store::tilde(&folder)
+            ))
         }
-        Some(_) => return Err("usage: todo log [on|off]".into()),
+        _ => Err("usage: todo log [on|off]".into()),
     }
-    Ok(())
 }
 
-fn cmd_path(project: &Option<String>) -> Result<(), String> {
-    let folder = store::resolve_folder(project.as_deref());
+fn cmd_path(project: Option<&str>, rest: &[String]) -> Result<String, String> {
+    no_args(rest, "todo path")?;
+    let folder = store::resolve_folder(project)?;
     let store = Store::new();
-    println!("folder: {}", store::tilde(&folder));
-    println!("file:   {}", store.file_for(&folder).display());
-    Ok(())
+    Ok(format!(
+        "folder: {}\nfile:   {}\n",
+        store::tilde(&folder),
+        store.file_for(&folder).display()
+    ))
 }
 
-fn cmd_setup(rest: &[String]) -> Result<(), String> {
-    let off = rest.iter().any(|a| a == "--off" || a == "off");
+fn cmd_setup(rest: &[String]) -> Result<String, String> {
+    let off = match rest {
+        [] => false,
+        [a] if a == "--off" => true,
+        _ => return Err("usage: todo setup [--off]".into()),
+    };
+    let mut out = String::new();
     if off {
         let files = agent::write_rule(false)?;
-        println!("  rule: removed from {} file(s)", files.len());
-        let dest = agent::installed_binary();
-        if dest.exists() {
-            std::fs::remove_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-            println!("  binary: removed {}", dest.display());
-        }
+        let _ = writeln!(out, "  rule: removed from {} file(s)", files.len());
         match agent::claude_hook(false, "") {
-            Ok(true) => println!("  Claude Code hook: removed"),
+            Ok(true) => out.push_str("  Claude Code hook: removed\n"),
             Ok(false) => {}
             Err(e) => eprintln!("  Claude Code hook: {e}"),
         }
-        return Ok(());
+        let dest = agent::installed_binary();
+        if dest.exists() || dest.symlink_metadata().is_ok() {
+            std::fs::remove_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+            let _ = writeln!(out, "  binary: removed {}", dest.display());
+        }
+        return Ok(out);
     }
     let dest = agent::install_self()?;
-    println!("  binary: {}", dest.display());
+    let _ = writeln!(out, "  binary: {}", dest.display());
     let files = agent::write_rule(true)?;
     for f in &files {
-        println!("  rule: {}", f.display());
+        let _ = writeln!(out, "  rule: {}", f.display());
     }
-    let hook_cmd = format!("\"{}\" hook", dest.display());
+    let hook_cmd = format!("{} hook", agent::shell_quote(&dest.to_string_lossy()));
     match agent::claude_hook(true, &hook_cmd) {
-        Ok(true) => println!("  Claude Code hook: registered (UserPromptSubmit)"),
+        Ok(true) => out.push_str("  Claude Code hook: registered (UserPromptSubmit)\n"),
         Ok(false) => {}
         Err(e) => eprintln!("  Claude Code hook: {e}"),
     }
-    Ok(())
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_nested_numbers_and_metadata() {
+        let items = vec![
+            Item {
+                text: "parent".into(),
+                due: Some("2026-01-02".into()),
+                children: vec![Item {
+                    text: "child".into(),
+                    done: true,
+                    done_at: Some("2026-01-01 10:00".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Item {
+                text: "next".into(),
+                ..Default::default()
+            },
+        ];
+        let mut out = String::new();
+        render_items(&items, "", 0, &mut out);
+        assert_eq!(
+            out,
+            "1. [ ] parent  (due 2026-01-02)\n  1.1 [x] child  (done 2026-01-01 10:00)\n2. [ ] next\n"
+        );
+    }
 }

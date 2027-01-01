@@ -83,18 +83,55 @@ Plain text, one file per project:
 Two spaces per nesting level; metadata comments are optional; edit by hand and
 the CLI keeps working.
 
+## Tests
+
+```sh
+cargo test          # 16 unit tests + 11 end-to-end tests, all in ~0.1s
+```
+
+- **Unit tests** live beside the code (`src/store.rs`, `src/agent.rs`,
+  `src/main.rs`): nested parse/render round-trips, metadata handling,
+  reject-unknown-lines, number/text/ambiguous lookup, reparenting with sibling
+  index shifts and cycle rejection, clear semantics, CRLF and malformed-marker
+  handling, shell quoting, output rendering, path-aware `~`.
+- **End-to-end tests** (`tests/e2e.rs`) spawn the real binary with isolated
+  `HOME`/`XDG_DATA_HOME` sandboxes and cover: nested add → edit → move → done →
+  undo → clear (checking the persisted Markdown), strict argument validation
+  leaving files byte-identical, corruption safety, git subdirs + linked
+  worktrees + `-p`, log gating of `todo hook`, `setup` / `setup --off`
+  idempotence (rules, binary, Claude hook), concurrent adds from 12 processes
+  (no lost items), and closed pipes exiting quietly.
+
 ## Why it's fast
 
-- **Zero dependencies** — `std` only. Clean release build is a couple of
-  seconds, binary is ~400 KB.
-- **No daemon, no index, no DB** — reads/writes one tiny text file per project,
-  atomic write (tmp + rename).
+- **Zero dependencies** — `std` only. Clean release build ~3.5s, binary ~480 KB.
+- **No daemon, no index, no DB** — one tiny text file per project, atomic write
+  (unique tmp + rename), output rendered into one string and written once.
+- **One `git` call per run** (`rev-parse --path-format=absolute --git-common-dir
+  --show-toplevel`); `~2.7 ms` per invocation including process start.
+- **Concurrency-safe** — mutations take a per-project file lock
+  (`File::lock`), reload, then save atomically, so parallel agents never lose
+  each other's items.
 - **Release profile**: `opt-level = 3`, fat LTO, one codegen unit, stripped,
   `panic = "abort"`.
-- **Easy to change**: ~900 lines across three files, each with unit tests:
-  - `src/store.rs` — data model, plain-text parse/render, tree ops, project paths
-  - `src/agent.rs` — rule injection, Claude hook, self-install, `now()`
-  - `src/main.rs` — argument parsing and commands
+- **Easy to change**: ~1100 lines + tests across four small modules:
+  - `src/store.rs` — data model, plain-text parse/render, tree ops, locking store
+  - `src/agent.rs` — rule injection, Claude hook, self-install
+  - `src/main.rs` — argument parsing, commands, rendering
+  - `src/util.rs` — atomic writes, local time
+  - `tests/e2e.rs` — process-level tests
+
+## Safety details
+
+- Unknown lines or unreadable files are reported as errors, never silently
+  rewritten (so a hand-edited list can't be clobbered).
+- Duplicate item texts are rejected with their numbers instead of guessing;
+  use the number.
+- Flags are validated strictly (`--due` twice, unknown flags, extra arguments
+  fail before touching the file).
+- `setup` only touches its own items: uninstall never creates files,
+  malformed rule markers are left untouched, writes are atomic, and the
+  installed binary is replaced by rename.
 
 ## License
 

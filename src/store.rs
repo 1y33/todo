@@ -11,18 +11,20 @@
 //! - [x] ship it <!-- done: 2026-01-01 10:00 -->
 //! ```
 //!
-//! Two spaces per nesting level. Metadata comments are optional and are stripped
-//! from the item text when reading.
+//! Two spaces per nesting level. Trailing `<!-- key: value -->` metadata comments
+//! are optional and stripped from the item text; anything else stays in the text.
 
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::util;
 
 pub const INDENT: &str = "  ";
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Item {
     pub text: String,
     pub done: bool,
@@ -31,7 +33,7 @@ pub struct Item {
     pub children: Vec<Item>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct List {
     pub folder: String,
     pub log: Option<bool>,
@@ -52,6 +54,8 @@ impl List {
         self.log.unwrap_or_else(default_log)
     }
 }
+
+// --- paths -----------------------------------------------------------------
 
 pub fn home() -> PathBuf {
     env::var_os("HOME")
@@ -101,18 +105,28 @@ pub fn slug(folder: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// Replace the home prefix with ~ for display.
+/// Replace the home prefix with ~ for display (path-aware: /home/cata2 is not /home/cata).
 pub fn tilde(folder: &str) -> String {
     let h = home();
-    let hs = h.to_string_lossy();
-    match folder.strip_prefix(hs.as_ref()) {
-        Some(rest) => format!("~{rest}"),
-        None => folder.to_string(),
+    match Path::new(folder).strip_prefix(&h) {
+        Ok(rest) => {
+            let r = rest.to_string_lossy();
+            if r.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{r}")
+            }
+        }
+        Err(_) => folder.to_string(),
     }
 }
 
 fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
+    let out = Command::new("git")
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -120,32 +134,66 @@ fn git(args: &[&str]) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-/// The project folder: explicit -p, else the git repo's main checkout, else the cwd.
-pub fn resolve_folder(arg: Option<&str>) -> String {
-    if let Some(p) = arg {
-        let path = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-        let s = path.to_string_lossy().trim_end_matches('/').to_string();
-        return if s.is_empty() { "/".into() } else { s };
-    }
-    if let Some(common) = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-        if let Some(repo) = common.strip_suffix("/.git") {
-            return repo.to_string();
+/// The git repo's main checkout (worktrees share it), or None outside a repo.
+/// One subprocess in the common case.
+pub fn git_project() -> Option<String> {
+    if let Some(out) = git(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        "--show-toplevel",
+    ]) {
+        let mut lines = out.lines();
+        let common = lines.next().unwrap_or("").trim();
+        let top = lines.next().unwrap_or("").trim();
+        if let Some(repo) = common.strip_suffix("/.git")
+            && !repo.is_empty()
+        {
+            return Some(repo.to_string());
+        }
+        if !top.is_empty() {
+            return Some(top.trim_end_matches('/').to_string());
         }
     }
-    if let Some(top) = git(&["rev-parse", "--show-toplevel"]) {
-        return top.trim_end_matches('/').to_string();
+    // Older git without --path-format: resolve the common dir from the top level.
+    let top = git(&["rev-parse", "--show-toplevel"])?;
+    if let Some(common) = git(&["rev-parse", "--git-common-dir"]) {
+        let p = Path::new(&common);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(&top).join(p)
+        };
+        if let Some(repo) = abs
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .strip_suffix("/.git")
+            && !repo.is_empty()
+        {
+            return Some(repo.to_string());
+        }
     }
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    Some(top.trim_end_matches('/').to_string())
+}
+
+/// The project folder: explicit -p (must exist), else the git repo's main checkout,
+/// else the cwd.
+pub fn resolve_folder(arg: Option<&str>) -> Result<String, String> {
+    if let Some(p) = arg {
+        let path = fs::canonicalize(p).map_err(|e| format!("project folder {p}: {e}"))?;
+        let s = path.to_string_lossy().trim_end_matches('/').to_string();
+        return Ok(if s.is_empty() { "/".into() } else { s });
+    }
+    if let Some(repo) = git_project() {
+        return Ok(repo);
+    }
+    let cwd = env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let s = fs::canonicalize(&cwd)
         .unwrap_or(cwd)
         .to_string_lossy()
         .trim_end_matches('/')
         .to_string();
-    if s.is_empty() { "/".into() } else { s }
-}
-
-pub fn in_git_repo() -> bool {
-    git(&["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true")
+    Ok(if s.is_empty() { "/".into() } else { s })
 }
 
 // --- parsing / rendering ---------------------------------------------------
@@ -168,49 +216,49 @@ fn parse_on_off(v: &str) -> Option<bool> {
     }
 }
 
-/// Split trailing/inline `<!-- key: value -->` metadata off an item's text.
+/// Strip supported trailing metadata comments (`<!-- due: ... -->`, `<!-- done: ... -->`).
+/// Anything else (including unknown comments) stays part of the text.
 fn split_meta(s: &str) -> (String, Option<String>, Option<String>) {
-    let mut text = String::new();
     let mut due = None;
     let mut done_at = None;
-    let mut rest = s;
-    while let Some(start) = rest.find("<!--") {
-        text.push_str(&rest[..start]);
-        let after = &rest[start + 4..];
-        match after.find("-->") {
-            Some(end) => {
-                let inner = after[..end].trim();
-                if let Some(v) = inner.strip_prefix("due:") {
-                    due = Some(v.trim().to_string());
-                } else if let Some(v) = inner.strip_prefix("done:") {
-                    done_at = Some(v.trim().to_string());
-                }
-                rest = &after[end + 3..];
-            }
-            None => {
-                text.push_str(&rest[start..]);
-                rest = "";
-                break;
-            }
+    let mut end = s.len();
+    loop {
+        let candidate = s[..end].trim_end();
+        if !candidate.ends_with("-->") {
+            end = candidate.len();
+            break;
         }
+        let Some(start) = candidate.rfind("<!--") else {
+            end = candidate.len();
+            break;
+        };
+        let inner = candidate[start + 4..candidate.len() - 3].trim();
+        if let Some(v) = inner.strip_prefix("due:") {
+            due = Some(v.trim().to_string());
+        } else if let Some(v) = inner.strip_prefix("done:") {
+            done_at = Some(v.trim().to_string());
+        } else {
+            end = candidate.len();
+            break;
+        }
+        end = start;
     }
-    text.push_str(rest);
-    (text.trim().to_string(), due, done_at)
+    (s[..end].trim().to_string(), due, done_at)
 }
 
 /// Build a tree from flat (depth, item) pairs using an ancestor stack.
-fn build_tree(flat: &[(usize, Item)]) -> Vec<Item> {
+fn build_tree(flat: Vec<(usize, Item)>) -> Vec<Item> {
     let mut roots: Vec<Item> = Vec::new();
     let mut stack: Vec<(usize, Item)> = Vec::new();
     for (depth, item) in flat {
-        while stack.last().is_some_and(|(d, _)| d >= depth) {
+        while stack.last().is_some_and(|(d, _)| *d >= depth) {
             let (_, done) = stack.pop().unwrap();
             match stack.last_mut() {
                 Some((_, parent)) => parent.children.push(done),
                 None => roots.push(done),
             }
         }
-        stack.push((*depth, item.clone()));
+        stack.push((depth, item));
     }
     while let Some((_, done)) = stack.pop() {
         match stack.last_mut() {
@@ -221,10 +269,15 @@ fn build_tree(flat: &[(usize, Item)]) -> Vec<Item> {
     roots
 }
 
-pub fn parse_list(src: &str) -> List {
+/// Parse one list file. Empty lines are fine; anything unrecognised is an error so
+/// a hand-edited file is never silently rewritten with content lost.
+pub fn parse_list(src: &str) -> Result<List, String> {
     let mut list = List::default();
     let mut flat: Vec<(usize, Item)> = Vec::new();
-    for line in src.lines() {
+    for (n, line) in src.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let t = line.trim_start();
         if let Some(v) = meta_line(t, "folder") {
             list.folder = v;
@@ -248,9 +301,12 @@ pub fn parse_list(src: &str) -> List {
         {
             (true, r)
         } else {
-            continue;
+            return Err(format!("line {}: unexpected line: {line}", n + 1));
         };
         let (text, due, done_at) = split_meta(rest);
+        if text.is_empty() {
+            return Err(format!("line {}: empty item text", n + 1));
+        }
         flat.push((
             depth,
             Item {
@@ -262,8 +318,8 @@ pub fn parse_list(src: &str) -> List {
             },
         ));
     }
-    list.items = build_tree(&flat);
-    list
+    list.items = build_tree(flat);
+    Ok(list)
 }
 
 pub fn render_list(list: &List) -> String {
@@ -278,11 +334,11 @@ pub fn render_list(list: &List) -> String {
             if b { "on" } else { "off" }
         ));
     }
-    write_items(&mut out, &list.items, 0);
+    render_items(&mut out, &list.items, 0);
     out
 }
 
-fn write_items(out: &mut String, items: &[Item], depth: usize) {
+fn render_items(out: &mut String, items: &[Item], depth: usize) {
     for it in items {
         for _ in 0..depth {
             out.push_str(INDENT);
@@ -296,7 +352,7 @@ fn write_items(out: &mut String, items: &[Item], depth: usize) {
             out.push_str(&format!(" <!-- done: {d} -->"));
         }
         out.push('\n');
-        write_items(out, &it.children, depth + 1);
+        render_items(out, &it.children, depth + 1);
     }
 }
 
@@ -309,39 +365,52 @@ pub fn number(path: &[usize]) -> String {
         .join(".")
 }
 
-/// Find an item by display number ("1", "1.2") or by exact text (depth-first).
-pub fn resolve(items: &[Item], key: &str) -> Option<Vec<usize>> {
+/// Find an item by display number ("1", "1.2") or exact text (depth-first).
+/// Duplicate texts are rejected with their numbers instead of guessing.
+pub fn locate(items: &[Item], key: &str) -> Result<Vec<usize>, String> {
     let key = key.trim();
-    if !key.is_empty() && key.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    if key.is_empty() {
+        return Err("No item \"\"".into());
+    }
+    if key.chars().all(|c| c.is_ascii_digit() || c == '.') {
         let mut path = Vec::new();
         let mut level = items;
         for part in key.split('.') {
-            let n: usize = part.parse().ok()?;
+            let n: usize = part.parse().map_err(|_| format!("No item \"{key}\""))?;
             if n == 0 || n > level.len() {
-                return None;
+                return Err(format!("No item \"{key}\""));
             }
             path.push(n - 1);
             level = &level[n - 1].children;
         }
-        return Some(path);
+        return Ok(path);
     }
-    fn dfs(items: &[Item], key: &str, path: &mut Vec<usize>) -> Option<Vec<usize>> {
+    fn dfs(items: &[Item], key: &str, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
         for (i, it) in items.iter().enumerate() {
             path.push(i);
             if it.text == key {
-                return Some(path.clone());
+                out.push(path.clone());
             }
-            if let Some(found) = dfs(&it.children, key, path) {
-                return Some(found);
-            }
+            dfs(&it.children, key, path, out);
             path.pop();
         }
-        None
     }
-    dfs(items, key, &mut Vec::new())
+    let mut matches = Vec::new();
+    dfs(items, key, &mut Vec::new(), &mut matches);
+    match matches.as_slice() {
+        [] => Err(format!("No item \"{key}\"")),
+        [one] => Ok(one.clone()),
+        many => {
+            let nums: Vec<String> = many.iter().map(|p| number(p)).collect();
+            Err(format!(
+                "Ambiguous item \"{key}\": matches {} — use the number",
+                nums.join(", ")
+            ))
+        }
+    }
 }
 
-pub fn get_mut<'a>(items: &'a mut Vec<Item>, path: &[usize]) -> Option<&'a mut Item> {
+pub fn get_mut<'a>(items: &'a mut [Item], path: &[usize]) -> Option<&'a mut Item> {
     let (first, rest) = path.split_first()?;
     let it = items.get_mut(*first)?;
     if rest.is_empty() {
@@ -364,20 +433,68 @@ pub fn remove(items: &mut Vec<Item>, path: &[usize]) -> Option<Item> {
     }
 }
 
-fn has_open(it: &Item) -> bool {
-    it.children.iter().any(|c| !c.done || has_open(c))
-}
-
-/// Remove finished items bottom-up; an item that still has open descendants stays.
+/// Remove finished items bottom-up; a finished item that still has open
+/// descendants stays (after the recursion, a kept child implies open work).
 pub fn clear_done(items: &mut Vec<Item>) -> usize {
     let mut removed = 0;
     for it in items.iter_mut() {
         removed += clear_done(&mut it.children);
     }
     let before = items.len();
-    items.retain(|it| !(it.done && !has_open(it)));
+    items.retain(|it| !it.done || !it.children.is_empty());
     removed += before - items.len();
     removed
+}
+
+pub struct Moved {
+    pub text: String,
+    /// Display number of the new parent; None when moved to the top level.
+    pub under: Option<String>,
+}
+
+/// Move the item at `from` under `dest` (a path in the pre-move tree), or to the
+/// top level when `dest` is None. Handles sibling index shifts and rejects cycles.
+pub fn move_item(
+    items: &mut Vec<Item>,
+    from: &[usize],
+    dest: Option<&[usize]>,
+) -> Result<Moved, String> {
+    if from.is_empty() {
+        return Err("No item to move".into());
+    }
+    if let Some(d) = dest
+        && d.starts_with(from)
+    {
+        return Err("Cannot move an item under itself".into());
+    }
+    let Some(removed) = remove(items, from) else {
+        return Err("No such item".into());
+    };
+    let text = removed.text.clone();
+    match dest {
+        None => {
+            items.push(removed);
+            Ok(Moved { text, under: None })
+        }
+        Some(target) => {
+            let mut tp = target.to_vec();
+            // Removing `from` shifts only its later siblings (and their subtrees).
+            if let Some((&idx, parent)) = from.split_last()
+                && tp.starts_with(parent)
+                && let Some(slot) = tp.get_mut(parent.len())
+                && *slot > idx
+            {
+                *slot -= 1;
+            }
+            let under = number(&tp);
+            let parent_item = get_mut(items, &tp).ok_or("Target moved away")?;
+            parent_item.children.push(removed);
+            Ok(Moved {
+                text,
+                under: Some(under),
+            })
+        }
+    }
 }
 
 // --- store -----------------------------------------------------------------
@@ -395,55 +512,99 @@ impl Store {
         self.dir.join(format!("{}.md", slug(folder)))
     }
 
-    pub fn load(&self, folder: &str) -> List {
-        match fs::read_to_string(self.file_for(folder)) {
-            Ok(src) => {
-                let mut l = parse_list(&src);
-                if l.folder.is_empty() {
-                    l.folder = folder.to_string();
-                }
-                l
-            }
-            Err(_) => List::new(folder),
-        }
+    fn lock_for(&self, folder: &str) -> PathBuf {
+        self.dir.join(format!(".{}.lock", slug(folder)))
     }
 
-    pub fn save(&self, list: &List) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
+    pub fn load(&self, folder: &str) -> Result<List, String> {
+        let path = self.file_for(folder);
+        let src = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(List::new(folder)),
+            Err(e) => return Err(format!("{}: {e}", tilde(&path.to_string_lossy()))),
+        };
+        let mut list =
+            parse_list(&src).map_err(|e| format!("{}: {e}", tilde(&path.to_string_lossy())))?;
+        if list.folder.is_empty() {
+            list.folder = folder.to_string();
+        } else if list.folder != folder {
+            return Err(format!(
+                "{} belongs to {}, not {} (slug collision?); refusing to touch it",
+                tilde(&path.to_string_lossy()),
+                list.folder,
+                folder
+            ));
+        }
+        Ok(list)
+    }
+
+    fn save(&self, list: &List) -> Result<(), String> {
+        fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let path = self.file_for(&list.folder);
-        let tmp = path.with_extension("md.tmp");
-        fs::write(&tmp, render_list(list))?;
-        fs::rename(&tmp, &path)
+        util::write_atomic(&path, render_list(list).as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Load, mutate and atomically save under a per-project file lock, so
+    /// concurrent agents and humans never clobber each other's changes.
+    pub fn update<T>(
+        &self,
+        folder: &str,
+        f: impl FnOnce(&mut List) -> Result<T, String>,
+    ) -> Result<T, String> {
+        fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        let lock_path = self.lock_for(folder);
+        let lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        lock.lock()
+            .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+        let mut list = self.load(folder)?;
+        let out = f(&mut list)?;
+        self.save(&list)?;
+        Ok(out) // the file lock is released when `lock` drops
     }
 
     /// Every non-empty list, sorted by folder.
-    pub fn all(&self) -> Vec<List> {
+    pub fn all(&self) -> Result<Vec<List>, String> {
         let mut out = Vec::new();
-        let Ok(rd) = fs::read_dir(&self.dir) else {
-            return out;
+        let rd = match fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(format!("{}: {e}", self.dir.display())),
         };
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("md") {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(&p) else {
-                continue;
-            };
-            let l = parse_list(&src);
+            let src = fs::read_to_string(&p)
+                .map_err(|e| format!("{}: {e}", tilde(&p.to_string_lossy())))?;
+            let l =
+                parse_list(&src).map_err(|e| format!("{}: {e}", tilde(&p.to_string_lossy())))?;
             if l.folder.is_empty() || l.items.is_empty() {
                 continue;
             }
             out.push(l);
         }
         out.sort_by(|a, b| a.folder.cmp(&b.folder));
-        out
+        Ok(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(text: &str) -> Item {
+        Item {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn slug_matches_old_encoding() {
@@ -461,7 +622,7 @@ mod tests {
     #[test]
     fn parses_and_roundtrips_nested() {
         let src = "<!-- folder: /tmp/p -->\n<!-- log: off -->\n- [ ] a <!-- due: 2026-01-02 -->\n  - [ ] b\n    - [x] c <!-- done: 2026-01-01 10:00 -->\n- [x] d\n";
-        let l = parse_list(src);
+        let l = parse_list(src).unwrap();
         assert_eq!(l.folder, "/tmp/p");
         assert_eq!(l.log, Some(false));
         assert_eq!(l.items.len(), 2);
@@ -472,35 +633,112 @@ mod tests {
     }
 
     #[test]
-    fn resolves_numbers_and_text() {
-        let mut items = vec![
-            Item {
-                text: "a".into(),
-                ..Default::default()
-            },
+    fn metadata_only_at_the_end_and_unknown_comments_stay() {
+        let (text, due, done) = split_meta("ship it <!-- due: 2026-01-02 -->");
+        assert_eq!(
+            (text.as_str(), due.as_deref(), done),
+            ("ship it", Some("2026-01-02"), None)
+        );
+        let (text, due, done) = split_meta("a <!-- keep me -->");
+        assert_eq!(text, "a <!-- keep me -->");
+        assert!(due.is_none() && done.is_none());
+        let (text, due, done) = split_meta("weird <!-- b --> text");
+        assert_eq!(text, "weird <!-- b --> text");
+        assert!(due.is_none() && done.is_none());
+        let (text, due, done) = split_meta("x <!-- due: D --> <!-- done: T -->");
+        assert_eq!(
+            (text.as_str(), due.as_deref(), done.as_deref()),
+            ("x", Some("D"), Some("T"))
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_lines_and_empty_text() {
+        assert!(parse_list("<!-- folder: /x -->\nstray line\n").is_err());
+        assert!(parse_list("- [ ]   \n").is_err());
+        assert!(parse_list("\n\n- [ ] ok\n").is_ok());
+    }
+
+    #[test]
+    fn locate_by_number_and_text_with_ambiguity() {
+        let items = vec![
+            item("a"),
             Item {
                 text: "b".into(),
-                children: vec![
-                    Item {
-                        text: "c".into(),
-                        ..Default::default()
-                    },
-                    Item {
-                        text: "d".into(),
-                        ..Default::default()
-                    },
-                ],
+                children: vec![item("c"), item("d"), item("dup")],
                 ..Default::default()
             },
+            item("dup"),
         ];
-        assert_eq!(resolve(&items, "1"), Some(vec![0]));
-        assert_eq!(resolve(&items, "2.2"), Some(vec![1, 1]));
-        assert_eq!(resolve(&items, "d"), Some(vec![1, 1]));
-        assert_eq!(resolve(&items, "2.3"), None);
+        assert_eq!(locate(&items, "1").unwrap(), vec![0]);
+        assert_eq!(locate(&items, "2.2").unwrap(), vec![1, 1]);
+        assert_eq!(locate(&items, "d").unwrap(), vec![1, 1]);
+        assert!(locate(&items, "2.4").unwrap_err().contains("No item"));
+        assert!(locate(&items, "0").is_err());
+        assert!(locate(&items, "1.2.1").is_err());
+        let err = locate(&items, "dup").unwrap_err();
+        assert!(
+            err.contains("Ambiguous") && err.contains("2.3") && err.contains("3"),
+            "{err}"
+        );
         assert_eq!(number(&[1, 0]), "2.1");
-        let removed = remove(&mut items, &[1, 0]).unwrap();
-        assert_eq!(removed.text, "c");
-        assert_eq!(get_mut(&mut items, &[1]).unwrap().children.len(), 1);
+    }
+
+    #[test]
+    fn move_item_reparents_and_rebases() {
+        // items: 1 a, 2 b, 3 c
+        let mut items = vec![item("a"), item("b"), item("c")];
+        let moved = move_item(&mut items, &[2], Some(&[0])).unwrap();
+        assert_eq!(moved.text, "c");
+        assert_eq!(moved.under.as_deref(), Some("1"));
+        assert_eq!(items[0].children[0].text, "c");
+
+        // move 1.1 (c) to top level
+        let moved = move_item(&mut items, &[0, 0], None).unwrap();
+        assert!(moved.under.is_none());
+        assert_eq!(items.last().unwrap().text, "c");
+
+        // sibling shift: move 1 (a) under 3 (c at root index 2) -> after removal c is index 1
+        let items2 = vec![item("a"), item("b"), item("c")];
+        let mut items = items2;
+        let moved = move_item(&mut items, &[0], Some(&[2])).unwrap();
+        assert_eq!(moved.under.as_deref(), Some("2")); // c became root item 2
+        assert_eq!(items[1].text, "c");
+        assert_eq!(items[1].children[0].text, "a");
+    }
+
+    #[test]
+    fn move_item_fixes_nested_target_index_and_rejects_cycles() {
+        // 1 a, 2 b; 2.1 b1, 2.2 b2
+        let build = || {
+            vec![
+                item("a"),
+                Item {
+                    text: "b".into(),
+                    children: vec![item("b1"), item("b2")],
+                    ..Default::default()
+                },
+            ]
+        };
+        // move 2.1 under 2 (its own parent): stays under 2, no panic
+        let mut items = build();
+        let moved = move_item(&mut items, &[1, 0], Some(&[1])).unwrap();
+        assert_eq!(moved.under.as_deref(), Some("2"));
+        assert!(move_item(&mut items, &[1], Some(&[1])).is_err());
+        assert!(move_item(&mut items, &[1], Some(&[1, 0])).is_err());
+
+        // move 2.1 under 1 (root before parent): index must not shift
+        let mut items = build();
+        let moved = move_item(&mut items, &[1, 0], Some(&[0])).unwrap();
+        assert_eq!(moved.under.as_deref(), Some("1"));
+        assert_eq!(items[0].children[0].text, "b1");
+
+        // move 1 under 2.2 (root after parent): root index shifts 1 -> 0
+        let mut items = build();
+        let moved = move_item(&mut items, &[0], Some(&[1, 1])).unwrap();
+        assert_eq!(moved.under.as_deref(), Some("1.2"));
+        assert_eq!(items[0].text, "b");
+        assert_eq!(items[0].children[1].children[0].text, "a");
     }
 
     #[test]
@@ -510,10 +748,7 @@ mod tests {
             done: true,
             ..Default::default()
         }];
-        items[0].children.push(Item {
-            text: "open".into(),
-            ..Default::default()
-        });
+        items[0].children.push(item("open"));
         items.push(Item {
             text: "done".into(),
             done: true,
@@ -524,5 +759,26 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "parent");
         assert_eq!(items[0].children.len(), 1);
+
+        // deep: done leaf under open parent is removed, parent remains
+        let mut deep = vec![Item {
+            text: "p".into(),
+            children: vec![Item {
+                text: "leaf".into(),
+                done: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        assert_eq!(clear_done(&mut deep), 1);
+        assert_eq!(deep[0].children.len(), 0);
+    }
+
+    #[test]
+    fn tilde_is_path_aware() {
+        let h = home().to_string_lossy().to_string();
+        assert_eq!(tilde(&format!("{h}/work")), "~/work");
+        assert_eq!(tilde(&h), "~");
+        assert_eq!(tilde(&format!("{h}2/work")), format!("{h}2/work"));
     }
 }
