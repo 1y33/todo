@@ -3,20 +3,7 @@
 Fast, nested, agent-aware to-do lists in plain text — zero dependencies, one
 small Rust binary.
 
-```text
-1. [ ] rework the todo app
-  1.1 [ ] nested sub-todos
-    1.1.1 [x] done items keep their time
-  1.2 [ ] agent auto-injection
-2. [ ] ship it  (due 2026-01-10 15:00)
-```
-
-## Showcase
-
-![todo showcase](assets/showcase.png)
-
-A small blue-and-cream poster for the CLI. The plain ASCII version is in
-[`assets/showcase.txt`](assets/showcase.txt); the HTML source is `assets/showcase.html`.
+<img src="assets/showcase.png" width="544" alt="todo lists Run tests and Tag release under Ship v1.0. The command todo done 1.1 checks off Run tests.">
 
 ## Install
 

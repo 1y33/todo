@@ -1,19 +1,7 @@
-████████  ██████  ██████   ██████
-   ██    ██    ██ ██   ██  ██    ██
-   ██    ██    ██ ██   ██  ██    ██
-   ██     ██████  ██████   ██████
-
-a fast, nested to-do list for you and your agents.
-
-$ todo add "rework the todo app"
-Added 1: rework the todo app
-$ todo add "nested sub-todos" -u 1
-Added under 1: nested sub-todos (1.1)
-$ todo list
-1. [ ] rework the todo app
-  1.1 [ ] nested sub-todos
-$ todo done 1.1
-Done 1.1: nested sub-todos
-
-plain text · zero dependencies · one binary · 45 tests
-github.com/1y33/todo
+       _______         $ todo
+      /  v   /|        1. [ ] Ship v1.0
+     /______/ |          1.1 [ ] Run tests
+     |______| /|         1.2 [ ] Tag release
+     |______|/ |
+     |______| /        $ todo done 1.1
+     |______|/         Done 1.1: Run tests
