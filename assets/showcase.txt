@@ -14,7 +14,7 @@ nested sub-todos. zero dependencies. plain text. shared with agents.
 
 early pre-alpha. one binary, no dependencies. your lists are plain text.
 
-  2.7 ms            0              480 KB            27
+  2.7 ms            0              480 KB            45
   per invocation    dependencies   single binary     tests
 
 agent   terminal
