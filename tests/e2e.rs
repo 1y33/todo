@@ -655,3 +655,249 @@ fn help_version_and_bad_commands() {
     let err = sb.fail(&p, &["-p"]);
     assert!(err.contains("usage:"), "stderr: {err}");
 }
+#[test]
+fn rejects_unstorable_text_and_metadata() {
+    let sb = Sandbox::new("validate");
+    let p = sb.project("app");
+    sb.ok(&p, &["add", "one"]);
+    let before = sb.list_text(&p);
+
+    for args in [
+        vec!["add", "two\nlines"],
+        vec!["add", "cr\rhere"],
+        vec!["add", "x <!-- due: 2026-01-01 -->"],
+        vec!["add", "ends -->"],
+        vec!["add", "text", "--due", "due\nlines"],
+        vec!["edit", "1", "new\nline"],
+        vec!["edit", "1", "a <!-- done: x -->"],
+    ] {
+        let err = sb.fail(&p, &args);
+        assert!(
+            err.contains("single line") || err.contains("must not contain"),
+            "todo {:?} stderr: {err}",
+            args
+        );
+        assert_eq!(sb.list_text(&p), before, "todo {:?} changed the file", args);
+    }
+
+    // odd but harmless hand-edited content still parses and displays
+    let file = sb.list_file(&p);
+    fs::write(
+        &file,
+        format!("<!-- folder: {} -->\n- [ ] weird <!-->\n", p.display()),
+    )
+    .unwrap();
+    assert!(sb.ok(&p, &["list"]).contains("weird <!-->"));
+}
+
+#[test]
+fn flag_values_and_literal_help() {
+    let sb = Sandbox::new("flags");
+    let p = sb.project("app");
+    sb.ok(&p, &["add", "one"]);
+
+    // a flag is never consumed as another flag's value
+    assert!(
+        sb.fail(&p, &["add", "task", "--due", "-u", "1"])
+            .contains("needs a value")
+    );
+    assert!(
+        sb.fail(&p, &["add", "task", "-u", "-1"])
+            .contains("needs a value")
+    );
+    assert!(!sb.list_text(&p).contains("task"));
+
+    // after --, --help is literal text
+    sb.ok(&p, &["add", "--", "--help"]);
+    assert!(sb.ok(&p, &["list"]).contains("2. [ ] --help"));
+    assert!(sb.ok(&p, &["--help"]).contains("usage: todo [-p <folder>]"));
+
+    // version commands reject extra arguments
+    assert!(sb.fail(&p, &["version", "extra"]).contains("usage:"));
+    assert!(sb.fail(&p, &["--version", "extra"]).contains("usage:"));
+    assert!(sb.ok(&p, &["--version"]).starts_with("todo "));
+    assert!(sb.ok(&p, &["version"]).contains("github.com/1y33/todo"));
+}
+
+#[test]
+fn setup_respects_foreign_binaries_and_hooks() {
+    let sb = Sandbox::new("owner");
+    let p = sb.project("app");
+    let settings = sb.home.join(".claude/settings.json");
+    let foreign_hook = "/opt/other/todo hook";
+    let foreign_hook2 = "echo /tmp/todo hook";
+    fs::write(
+        &settings,
+        format!(
+            r#"{{"hooks":{{"UserPromptSubmit":[{{"hooks":[{{"type":"command","command":"{foreign_hook}"}},{{"type":"command","command":"{foreign_hook2}"}}]}}]}}}}"#
+        ),
+    )
+    .unwrap();
+
+    // a stranger's executable at ~/.local/bin/todo is not replaced by default
+    let dest = sb.home.join(".local/bin/todo");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&dest, "#!/bin/sh\necho not-a-todo\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let err = sb.fail(&p, &["setup"]);
+    assert!(err.contains("already exists"), "stderr: {err}");
+    assert_eq!(
+        fs::read_to_string(&dest).unwrap(),
+        "#!/bin/sh\necho not-a-todo\n"
+    );
+    assert!(!sb.list_file(&p).exists());
+    let json = fs::read_to_string(&settings).unwrap();
+    assert!(json.contains(foreign_hook) && json.contains(foreign_hook2));
+    assert!(!json.contains(&format!("{} hook", dest.display())));
+
+    // --force replaces it, keeps unrelated hooks, and registers ours
+    let out = sb.ok(&p, &["setup", "--force"]);
+    assert!(out.contains("binary:"), "setup out: {out}");
+    let ver = Command::new(&dest).arg("--version").output().unwrap();
+    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("todo "));
+    if jq_available() {
+        let json = fs::read_to_string(&settings).unwrap();
+        assert!(
+            json.contains(foreign_hook) && json.contains(foreign_hook2),
+            "settings: {json}"
+        );
+        assert!(
+            json.contains(&format!("{} hook", dest.display())),
+            "settings: {json}"
+        );
+    }
+
+    // setup --off removes only our hook and our binary
+    sb.ok(&p, &["setup", "--off"]);
+    assert!(!dest.exists());
+    if jq_available() {
+        let json = fs::read_to_string(&settings).unwrap();
+        assert!(
+            json.contains(foreign_hook) && json.contains(foreign_hook2),
+            "settings: {json}"
+        );
+        assert!(
+            !json.contains(&format!("{} hook", dest.display())),
+            "settings: {json}"
+        );
+    }
+
+    // uninstall leaves a foreign binary alone
+    fs::write(&dest, "#!/bin/sh\necho not-a-todo\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    sb.ok(&p, &["setup", "--off"]);
+    assert_eq!(
+        fs::read_to_string(&dest).unwrap(),
+        "#!/bin/sh\necho not-a-todo\n"
+    );
+
+    // uninstall with no settings.json does not create one
+    let sb2 = Sandbox::new("nosettings");
+    let p2 = sb2.project("app");
+    assert!(!sb2.home.join(".claude/settings.json").exists());
+    sb2.ok(&p2, &["setup", "--off"]);
+    assert!(!sb2.home.join(".claude/settings.json").exists());
+}
+
+#[test]
+fn setup_without_jq_changes_nothing() {
+    let sb = Sandbox::new("nojq");
+    let p = sb.project("app");
+    let out = Command::new(bin())
+        .args(["setup"])
+        .current_dir(&p)
+        .env("HOME", &sb.home)
+        .env("XDG_DATA_HOME", &sb.data)
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("jq"));
+    assert!(!sb.home.join(".local/bin/todo").exists());
+    assert!(!sb.home.join(".claude/CLAUDE.md").exists());
+    assert!(!sb.home.join(".claude/settings.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn list_file_permissions_are_preserved() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("perms");
+    let p = sb.project("app");
+    sb.ok(&p, &["add", "one"]);
+    let file = sb.list_file(&p);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    sb.ok(&p, &["add", "two"]);
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn slug_colliding_folders_are_separate_lists() {
+    let sb = Sandbox::new("collide");
+    let a = sb.plain_dir("a-b/c");
+    let b = sb.plain_dir("a/b-c");
+    assert_eq!(slug(&a.to_string_lossy()), slug(&b.to_string_lossy()));
+    sb.ok(&a, &["add", "in a"]);
+    sb.ok(&b, &["add", "in b"]);
+    let la = sb.ok(&a, &["list"]);
+    let lb = sb.ok(&b, &["list"]);
+    assert!(la.contains("in a") && !la.contains("in b"), "a: {la}");
+    assert!(lb.contains("in b") && !lb.contains("in a"), "b: {lb}");
+    // both lists exist as files and survive a re-read
+    let files: Vec<_> = fs::read_dir(sb.data.join("todo/lists"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
+        .collect();
+    assert_eq!(files.len(), 2, "files: {files:?}");
+}
+
+#[test]
+fn malformed_indentation_and_metadata_are_rejected() {
+    let sb = Sandbox::new("indent");
+    let p = sb.project("app");
+    let file = sb.list_file(&p);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+    for body in [
+        "<!-- folder: <p> -->\n- [ ] a\n - [ ] one space\n",
+        "<!-- folder: <p> -->\n- [ ] a\n    - [ ] skipped\n",
+        "<!-- folder: <p> -->\n<!-- log: maybe -->\n- [ ] a\n",
+    ] {
+        let text = body.replace("<p>", &p.to_string_lossy());
+        fs::write(&file, &text).unwrap();
+        let err = sb.fail(&p, &["add", "x"]);
+        assert!(err.contains("line "), "stderr: {err}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            text,
+            "file was rewritten"
+        );
+    }
+}
+
+#[test]
+fn project_folder_with_trailing_space_roundtrips() {
+    let sb = Sandbox::new("space");
+    let dir = sb.root.join("space ");
+    fs::create_dir_all(&dir).unwrap();
+    let dir = fs::canonicalize(&dir).unwrap();
+    let d = dir.to_string_lossy().to_string();
+    sb.ok(&sb.root, &["-p", &d, "add", "trailing space project"]);
+    let list = sb.ok(&sb.root, &["-p", &d, "list"]);
+    assert!(list.contains("trailing space project"), "list: {list}");
+    sb.ok(&sb.root, &["-p", &d, "done", "1"]);
+    assert!(
+        sb.ok(&sb.root, &["-p", &d, "list"])
+            .contains("[x] trailing space project")
+    );
+}

@@ -89,6 +89,16 @@ fn default_log() -> bool {
     true
 }
 
+/// Stable 64-bit FNV-1a hash, for slug-collision file names.
+pub fn hash_folder(folder: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in folder.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// Folder path -> file name, same encoding the old coral lists used.
 pub fn slug(folder: &str) -> String {
     let mut out = String::new();
@@ -208,6 +218,28 @@ fn meta_line(line: &str, key: &str) -> Option<String> {
     Some(v.to_string())
 }
 
+/// The folder header keeps trailing spaces in the path: `<!-- folder: /x  -->`
+/// is the folder `/x ` (one space is the separator before `-->`).
+fn folder_meta(line: &str) -> Option<String> {
+    let inner = line.strip_prefix("<!--")?.strip_suffix("-->")?;
+    let inner = inner.strip_prefix(' ').unwrap_or(inner);
+    let rest = inner.strip_prefix("folder:")?;
+    let rest = rest.strip_prefix(' ').unwrap_or(rest);
+    let rest = rest.strip_suffix(' ').unwrap_or(rest);
+    Some(rest.to_string())
+}
+
+/// Reject item text or due values that could not survive a save/load round-trip.
+pub fn validate_text(s: &str, what: &str) -> Result<(), String> {
+    if s.contains('\n') || s.contains('\r') {
+        return Err(format!("{what} must be a single line"));
+    }
+    if s.contains("<!--") || s.contains("-->") {
+        return Err(format!("{what} must not contain <!-- or -->"));
+    }
+    Ok(())
+}
+
 fn parse_on_off(v: &str) -> Option<bool> {
     match v.trim() {
         "on" => Some(true),
@@ -232,6 +264,11 @@ fn split_meta(s: &str) -> (String, Option<String>, Option<String>) {
             end = candidate.len();
             break;
         };
+        // Guard against overlapping delimiters (e.g. "<!-->").
+        if start + 4 > candidate.len() - 3 {
+            end = candidate.len();
+            break;
+        }
         let inner = candidate[start + 4..candidate.len() - 3].trim();
         if let Some(v) = inner.strip_prefix("due:") {
             due = Some(v.trim().to_string());
@@ -274,25 +311,44 @@ fn build_tree(flat: Vec<(usize, Item)>) -> Vec<Item> {
 pub fn parse_list(src: &str) -> Result<List, String> {
     let mut list = List::default();
     let mut flat: Vec<(usize, Item)> = Vec::new();
+    let mut last_depth: Option<usize> = None;
     for (n, line) in src.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let t = line.trim_start();
-        if let Some(v) = meta_line(t, "folder") {
+        if let Some(v) = folder_meta(t) {
             list.folder = v;
             continue;
         }
         if let Some(v) = meta_line(t, "log") {
-            list.log = parse_on_off(&v);
+            list.log = Some(
+                parse_on_off(&v).ok_or_else(|| format!("line {}: log must be on or off", n + 1))?,
+            );
             continue;
         }
         if let Some(v) = meta_line(t, "sync") {
-            list.sync = parse_on_off(&v);
+            list.sync = Some(
+                parse_on_off(&v)
+                    .ok_or_else(|| format!("line {}: sync must be on or off", n + 1))?,
+            );
             continue;
         }
         let spaces = line.len() - t.len();
+        if !line[..spaces].bytes().all(|b| b == b' ') || spaces % 2 != 0 {
+            return Err(format!("line {}: indent items with pairs of spaces", n + 1));
+        }
         let depth = spaces / 2;
+        match last_depth {
+            None if depth != 0 => {
+                return Err(format!("line {}: first item must not be indented", n + 1));
+            }
+            Some(prev) if depth > prev + 1 => {
+                return Err(format!("line {}: skipped nesting level", n + 1));
+            }
+            _ => {}
+        }
+        last_depth = Some(depth);
         let (done, rest) = if let Some(r) = t.strip_prefix("- [ ] ") {
             (false, r)
         } else if let Some(r) = t
@@ -508,8 +564,33 @@ impl Store {
         Store { dir: lists_dir() }
     }
 
+    /// The file for a project. Legacy slug paths stay for existing lists; two
+    /// folders that slug the same get a hash-suffixed file for the second one.
     pub fn file_for(&self, folder: &str) -> PathBuf {
-        self.dir.join(format!("{}.md", slug(folder)))
+        let s = slug(folder);
+        if !s.is_empty() {
+            let legacy = self.dir.join(format!("{s}.md"));
+            if !legacy.exists() || self.folder_at(&legacy).is_none_or(|f| f == folder) {
+                return legacy;
+            }
+        }
+        let stem = if s.is_empty() { "p" } else { s.as_str() };
+        self.dir
+            .join(format!("{stem}-{:016x}.md", hash_folder(folder)))
+    }
+
+    fn folder_at(&self, path: &Path) -> Option<String> {
+        let src = fs::read_to_string(path).ok()?;
+        for line in src.lines() {
+            let t = line.trim_start();
+            if let Some(v) = folder_meta(t) {
+                return Some(v);
+            }
+            if !t.is_empty() && !t.starts_with("<!--") {
+                break;
+            }
+        }
+        None
     }
 
     fn lock_for(&self, folder: &str) -> PathBuf {
@@ -540,8 +621,13 @@ impl Store {
 
     fn save(&self, list: &List) -> Result<(), String> {
         fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        let rendered = render_list(list);
+        match parse_list(&rendered) {
+            Ok(back) if back == *list => {}
+            _ => return Err("refusing to save: the list would not round-trip".to_string()),
+        }
         let path = self.file_for(&list.folder);
-        util::write_atomic(&path, render_list(list).as_bytes())
+        util::write_atomic(&path, rendered.as_bytes())
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -576,7 +662,8 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
             Err(e) => return Err(format!("{}: {e}", self.dir.display())),
         };
-        for e in rd.flatten() {
+        for e in rd {
+            let e = e.map_err(|e| format!("{}: {e}", self.dir.display()))?;
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("md") {
                 continue;
@@ -780,5 +867,84 @@ mod tests {
         assert_eq!(tilde(&format!("{h}/work")), "~/work");
         assert_eq!(tilde(&h), "~");
         assert_eq!(tilde(&format!("{h}2/work")), format!("{h}2/work"));
+    }
+
+    #[test]
+    fn overlapping_delimiters_do_not_panic_and_roundtrip() {
+        let (text, due, done) = split_meta("text <!-->");
+        assert_eq!(text, "text <!-->");
+        assert!(due.is_none() && done.is_none());
+        let (text, _, _) = split_meta("<!-->");
+        assert_eq!(text, "<!-->");
+        let src = "<!-- folder: /p -->\n- [ ] weird <!-->\n";
+        let l = parse_list(src).unwrap();
+        assert_eq!(l.items[0].text, "weird <!-->");
+        assert_eq!(render_list(&l), src);
+    }
+
+    #[test]
+    fn reject_bad_indentation() {
+        assert!(parse_list("- [ ] a\n - [ ] one space\n").is_err());
+        assert!(parse_list("  - [ ] indented first\n").is_err());
+        assert!(parse_list("- [ ] a\n    - [ ] skipped level\n").is_err());
+        assert!(parse_list("- [ ] a\n\t- [ ] tab\n").is_err());
+        assert!(parse_list("- [ ] a\n  - [ ] fine\n").is_ok());
+    }
+
+    #[test]
+    fn reject_invalid_metadata_values() {
+        assert!(parse_list("<!-- log: maybe -->\n").is_err());
+        assert!(parse_list("<!-- sync: yes -->\n").is_err());
+        let l = parse_list("<!-- log: on -->\n- [ ] a\n").unwrap();
+        assert_eq!(l.log, Some(true));
+    }
+
+    #[test]
+    fn folder_with_trailing_space_roundtrips() {
+        let l = List {
+            folder: "/tmp/space ".into(),
+            items: vec![item("a")],
+            ..Default::default()
+        };
+        let out = render_list(&l);
+        assert_eq!(parse_list(&out).unwrap().folder, "/tmp/space ");
+        assert_eq!(out, "<!-- folder: /tmp/space  -->\n- [ ] a\n");
+    }
+
+    #[test]
+    fn validate_text_guards() {
+        assert!(validate_text("normal item", "x").is_ok());
+        assert!(validate_text("two\nlines", "x").is_err());
+        assert!(validate_text("cr\rhere", "x").is_err());
+        assert!(validate_text("a <!-- due: x -->", "x").is_err());
+        assert!(validate_text("ends -->", "x").is_err());
+    }
+
+    #[test]
+    fn deep_move_under_later_subtree() {
+        // 1 a(1.1 x), 2 b, 3 c(3.1 c1, 3.2 c2)
+        let mut items = vec![
+            Item {
+                text: "a".into(),
+                children: vec![item("x")],
+                ..Default::default()
+            },
+            item("b"),
+            Item {
+                text: "c".into(),
+                children: vec![item("c1"), item("c2")],
+                ..Default::default()
+            },
+        ];
+        let moved = move_item(&mut items, &[0, 0], Some(&[2, 1])).unwrap();
+        assert_eq!(moved.under.as_deref(), Some("3.2"));
+        assert_eq!(items[2].children[1].children[0].text, "x");
+        assert!(items[0].children.is_empty());
+    }
+
+    #[test]
+    fn hash_is_deterministic() {
+        assert_eq!(hash_folder("/a/b"), hash_folder("/a/b"));
+        assert_ne!(hash_folder("/a/b"), hash_folder("/a/c"));
     }
 }

@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>todo — a stupidly fast to-do list</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{--ground:#090909;--panel:#0d0d0d;--raised:#131313;--ink:#f2f2f2;--cream:#fff3ec;--red:#dc1f3a;--kick:#f4475f;--pink:#ff93ae;--yellow:#ffe6a3;--dim:#8a8a8a;--line:#222}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--ground);color:var(--ink);font-family:"IBM Plex Mono",ui-monospace,monospace;-webkit-font-smoothing:antialiased}
+  .root{max-width:1180px;margin:0 auto;padding:0 44px 72px;position:relative}
+  .top{display:flex;justify-content:space-between;align-items:center;padding:26px 0 0;font-size:12px;color:var(--dim)}
+  .pill{border:1px solid var(--line);border-radius:99px;padding:4px 12px;color:var(--ink)}
+  .pill b{color:var(--kick);font-weight:500}
+  .hero{position:relative;padding-top:54px}
+  .wordmark{position:relative;display:inline-block;font-family:"Anton",Impact,sans-serif;font-size:clamp(140px,23vw,300px);line-height:.82;letter-spacing:-.035em;color:var(--cream);text-transform:uppercase}
+  .drop{position:absolute;left:-.06em;top:.02em;width:.52em;height:.78em;background:linear-gradient(160deg,#ff4258 0%,#dc1f3a 48%,#7d0620 100%);clip-path:polygon(50% 0,92% 34%,86% 74%,50% 100%,14% 74%,8% 34%);z-index:-1;transform:rotate(-7deg);filter:blur(.2px)}
+  .wordmark .smear{position:absolute;right:-.02em;bottom:.03em;width:.55em;height:.06em;background:var(--red);opacity:.85;transform:rotate(-1.4deg)}
+  .lead{margin:44px 0 0;max-width:760px;font-size:19px;line-height:1.6;color:#e4e4e4}
+  .lead a{color:var(--cream);text-decoration:none;border-bottom:2px solid var(--red);padding-bottom:1px;font-weight:600}
+  .warn{margin:18px 0 0;font-size:13px;color:var(--dim)}
+  .warn strong{color:var(--kick);font-weight:600}
+  .tabs{display:flex;gap:26px;margin:40px 0 10px;font-size:13px}
+  .tabs .on{color:var(--cream);border-bottom:2px solid var(--kick);padding-bottom:4px}
+  .tabs .off{color:var(--dim);padding-bottom:4px}
+  .cmd{display:flex;justify-content:space-between;align-items:center;gap:18px;background:var(--panel);border-left:2px solid var(--red);border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:15px 18px;font-size:13.5px;color:var(--cream);white-space:nowrap;overflow:hidden}
+  .cmd .c{color:var(--kick)} .cmd .url{color:var(--pink)} .cmd .flag{color:var(--yellow)}
+  .copy{color:var(--dim);font-size:11px;border:1px solid var(--line);border-radius:5px;padding:2px 7px}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:26px;margin:58px 0 0;padding:34px 0 8px;border-top:1px solid var(--line)}
+  .stat .n{font-family:"Anton",sans-serif;font-size:62px;line-height:.9;color:var(--kick);letter-spacing:-.01em}
+  .stat .n small{font-size:24px;color:var(--pink);margin-left:4px;font-family:"IBM Plex Mono",monospace;letter-spacing:0}
+  .stat .l{margin-top:10px;font-size:11.5px;line-height:1.6;color:var(--dim)}
+  h2{font-family:"Anton",sans-serif;font-weight:400;letter-spacing:.01em;font-size:34px;color:var(--cream);margin:64px 0 6px;text-transform:lowercase}
+  .sub{font-size:13px;color:var(--dim);margin:0 0 22px}
+  .bars{display:flex;flex-direction:column;gap:0;border-top:1px solid var(--line)}
+  .bar{display:grid;grid-template-columns:210px 1fr 90px;gap:20px;align-items:center;padding:13px 0;border-bottom:1px solid var(--line);font-size:12.5px}
+  .bar .name{color:var(--cream)} .bar .name span{color:var(--dim)}
+  .track{height:6px;background:#1a1a1a;border-radius:99px;overflow:hidden}
+  .fill{height:100%;background:linear-gradient(90deg,#ff5e78,#dc1f3a);border-radius:99px}
+  .bar .val{text-align:right;color:var(--pink)}
+  .term{margin-top:14px;background:#0b0b0b;border:1px solid var(--line);border-radius:10px;overflow:hidden;box-shadow:0 30px 80px rgba(220,31,58,.10)}
+  .term-head{display:flex;align-items:center;gap:8px;padding:11px 16px;border-bottom:1px solid var(--line);background:#0f0f0f;font-size:11px;color:var(--dim)}
+  .dot{width:9px;height:9px;border-radius:99px;background:#252525}.dot.r{background:var(--red)}.dot.k{background:#5a2030}
+  .term-body{padding:20px 22px;font-size:13.5px;line-height:1.75;color:#d9d9d9;white-space:pre;overflow-x:auto}
+  .pr{color:var(--kick)} .ok{color:#8ee6a8} .du{color:var(--yellow)} .mut{color:#7a7a7a} .ws{color:var(--pink)} .dn{color:#8ee6a8}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:26px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:20px 22px}
+  .card h3{margin:0 0 10px;font-size:12px;font-weight:500;color:var(--kick);letter-spacing:.08em;text-transform:uppercase}
+  .card pre{margin:0;font-family:"IBM Plex Mono",monospace;font-size:12.5px;line-height:1.7;color:#cfcfcf;white-space:pre}
+  .card .k{color:var(--pink)} .card .c{color:var(--dim)}
+  .foot{display:flex;justify-content:space-between;align-items:center;margin-top:60px;padding-top:26px;border-top:1px solid var(--line);font-size:12px;color:var(--dim)}
+  .star{display:inline-flex;align-items:center;gap:8px;background:linear-gradient(180deg,#ff4258,#c9112d);color:#fff3ec;text-decoration:none;font-weight:600;padding:9px 16px;border-radius:8px;font-size:12.5px;box-shadow:0 6px 20px rgba(220,31,58,.3)}
+</style></head><body><div class="root">
+  <div class="top"><span>todo — v0.1.0</span><span class="pill"><b>45</b> tests passing</span></div>
+  <div class="hero">
+    <div class="wordmark"><span class="drop"></span>TODO<span class="smear"></span></div>
+    <p class="lead">a <a href="#">stupidly fast</a> to-do list for building anything. <a href="#">nested</a> sub-todos, <a href="#">plain text</a> storage, <a href="#">agent-aware</a> by design.</p>
+    <p class="warn"><strong>early pre-alpha.</strong> one binary, zero dependencies. your lists are plain text and stay yours.</p>
+    <div class="tabs"><span class="on">agent</span><span class="off">terminal</span></div>
+    <div class="cmd"><span><span class="c">Set up todo</span> from <span class="url">https://github.com/1y33/todo</span> and let your agents <span class="flag">keep the list</span>.</span><span class="copy">copy</span></div>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="n">2.7<small>ms</small></div><div class="l">per invocation,<br>including process start.</div></div>
+    <div class="stat"><div class="n">0</div><div class="l">crate dependencies.<br>std only.</div></div>
+    <div class="stat"><div class="n">480<small>KB</small></div><div class="l">single static-feeling<br>release binary.</div></div>
+    <div class="stat"><div class="n">45</div><div class="l">unit + end-to-end<br>tests, ~0.1 s.</div></div>
+  </div>
+
+  <h2>really fast</h2>
+  <p class="sub">measured on this machine. no daemon. no database. one text file per project.</p>
+  <div class="bars">
+    <div class="bar"><div class="name">todo list <span>· 100 runs</span></div><div class="track"><div class="fill" style="width:22%"></div></div><div class="val">0.27 s</div></div>
+    <div class="bar"><div class="name">todo hook <span>· 100 runs</span></div><div class="track"><div class="fill" style="width:26%"></div></div><div class="val">0.32 s</div></div>
+    <div class="bar"><div class="name">clean release build</div><div class="track"><div class="fill" style="width:64%"></div></div><div class="val">4.5 s</div></div>
+    <div class="bar"><div class="name">concurrent adds <span>· 12 processes</span></div><div class="track"><div class="fill" style="width:100%"></div></div><div class="val">0 lost</div></div>
+  </div>
+
+  <h2>nested</h2>
+  <p class="sub">sub-todos to any depth. address by number (1.2.1) or exact text.</p>
+  <div class="term">
+    <div class="term-head"><span class="dot r"></span><span class="dot k"></span><span class="dot"></span><span>~/demo — todo</span></div>
+    <div class="term-body"><span class="pr">$</span> todo add "rework the todo app"
+Added 1: rework the todo app
+<span class="pr">$</span> todo add "nested sub-todos" -u 1
+Added under 1: nested sub-todos (1.1)
+<span class="pr">$</span> todo add "done items keep their time" -u 1.1
+Added under 1.1: done items keep their time (1.1.1)
+<span class="pr">$</span> todo add "agent auto-injection" -u 1
+Added under 1: agent auto-injection (1.2)
+<span class="pr">$</span> todo list
+1. [ ] rework the todo app
+  1.1 [ ] nested sub-todos
+    1.1.1 [ ] done items keep their time
+  1.2 [<span class="dn">x</span>] agent auto-injection  <span class="mut">(done 2027-01-01 18:45)</span>
+  1.3 [ ] ship it  <span class="du">(due 2026-01-10 15:00)</span></div>
+  </div>
+
+  <h2>plain text</h2>
+  <p class="sub">the file is the database. two spaces per nesting level. edit it by hand.</p>
+  <div class="cols">
+    <div class="card"><h3>~/.local/share/todo/lists/demo.md</h3><pre><span class="c">&lt;!-- folder: /home/me/demo --&gt;</span>
+<span class="k">- [ ]</span> rework the todo app
+  <span class="k">- [ ]</span> nested sub-todos
+    <span class="k">- [ ]</span> done items keep their time
+  <span class="k">- [x]</span> agent auto-injection <span class="c">&lt;!-- done: 2027-01-01 18:45 --&gt;</span>
+  <span class="k">- [ ]</span> ship it <span class="c">&lt;!-- due: 2026-01-10 15:00 --&gt;</span></pre></div>
+    <div class="card"><h3>agent auto-injection</h3><pre><span class="k">todo setup</span> writes one rule block into
+~/.claude/CLAUDE.md, ~/.codex/AGENTS.md,
+~/.pi/agent/AGENTS.md, ~/.kimi-code/AGENTS.md
+and registers a Claude Code hook:
+
+  <span class="k">todo hook</span>  <span class="c"># one line per prompt</span>
+  <span class="k">todo log off</span> <span class="c"># silence this project</span>
+
+while logging is on, agents add what you ask
+for, split big items with <span class="k">todo add x -u 1</span>,
+and tick them with <span class="k">todo done 1.2</span>.</pre></div>
+  </div>
+
+  <div class="foot"><span>github.com/1y33/todo — MIT · Rust · zero deps</span><a class="star" href="https://github.com/1y33/todo">★ Star on GitHub</a></div>
+</div></body></html>

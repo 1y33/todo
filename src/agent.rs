@@ -12,7 +12,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::store;
@@ -107,6 +107,31 @@ fn strip_rule(src: &str) -> String {
     text.to_string()
 }
 
+/// Rule markers must be balanced (one start per end, no nesting). Files with
+/// malformed markers are left untouched instead of being rewritten.
+pub fn check_markers(src: &str) -> Result<(), String> {
+    let mut inside = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if t == RULE_START {
+            if inside {
+                return Err("nested <!-- todo:rule --> marker".into());
+            }
+            inside = true;
+        } else if t == RULE_END {
+            if !inside {
+                return Err("stray <!-- /todo:rule --> marker".into());
+            }
+            inside = false;
+        }
+    }
+    if inside {
+        Err("unclosed <!-- todo:rule --> marker".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn with_rule(existing: &str, on: bool) -> String {
     let nl = newline_of(existing);
     let base = strip_rule(existing);
@@ -143,6 +168,7 @@ pub fn write_rule(on: bool) -> Result<Vec<PathBuf>, String> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(format!("{}: {e}", f.display())),
         };
+        check_markers(&existing).map_err(|e| format!("{}: {e} (fix by hand)", f.display()))?;
         let next = with_rule(&existing, on);
         if next != existing {
             util::write_atomic(&f, next.as_bytes()).map_err(|e| format!("{}: {e}", f.display()))?;
@@ -170,9 +196,20 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Add or remove our UserPromptSubmit hook. Ok(false) = no ~/.claude, skipped.
+/// The exact hook command we register for a given installed binary path.
+pub fn hook_command(path: &Path) -> String {
+    format!("{} hook", shell_quote(&path.to_string_lossy()))
+}
+
+/// Add or remove our UserPromptSubmit hook. Ok(false) = nothing to do (no
+/// ~/.claude, or on uninstall no settings.json to clean); no files are created
+/// just to remove a hook.
 pub fn claude_hook(on: bool, command: &str) -> Result<bool, String> {
     if !store::home().join(".claude").is_dir() {
+        return Ok(false);
+    }
+    let settings = claude_settings();
+    if !on && !settings.is_file() {
         return Ok(false);
     }
     if Command::new("jq")
@@ -186,17 +223,16 @@ pub fn claude_hook(on: bool, command: &str) -> Result<bool, String> {
             "jq not found; add this hook to ~/.claude/settings.json yourself: {command}"
         ));
     }
-    let settings = claude_settings();
     let src = match fs::read_to_string(&settings) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => "{}".to_string(),
         Err(e) => return Err(format!("{}: {e}", settings.display())),
     };
-    // Only touches Coral's... our own hooks: commands whose basename is todo running "hook".
+    // Only our exact command is removed; other tools' hooks are left alone.
     let filter = r#"
         .hooks.UserPromptSubmit = (
           (.hooks.UserPromptSubmit // [])
-          | map(.hooks |= map(select(((.command // "") | test("(^|/)todo['\"]? +hook$")) | not)))
+          | map(.hooks |= map(select((.command // "") != $c)))
           | map(select((.hooks | length) > 0))
         )
         | if $on == "on" and $c != "" then
@@ -248,13 +284,40 @@ pub fn installed_binary() -> PathBuf {
     store::home().join(".local/bin/todo")
 }
 
-/// Copy the running executable to ~/.local/bin/todo atomically (unless already there).
-pub fn install_self() -> Result<PathBuf, String> {
+/// Marker embedded in our binary so we can tell our installation from a
+/// stranger's executable of the same name without running it.
+const OWNER_MARKER: &[u8] = b"github.com/1y33/todo";
+
+/// Whether `path` is a `todo` binary (this build's marker, or an older build
+/// that answers `--version` with "todo ...").
+pub fn is_our_binary(path: &Path) -> bool {
+    if let Ok(bytes) = fs::read(path)
+        && bytes.windows(OWNER_MARKER.len()).any(|w| w == OWNER_MARKER)
+    {
+        return true;
+    }
+    Command::new(path)
+        .arg("--version")
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).starts_with("todo "))
+        .unwrap_or(false)
+}
+
+/// Copy the running executable to ~/.local/bin/todo atomically (unless already
+/// there). An existing file that is not ours is only replaced with `force`.
+pub fn install_self(force: bool) -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
     let dest = installed_binary();
     if fs::canonicalize(&dest).ok().is_some_and(|d| d == exe) {
         return Ok(dest);
+    }
+    if dest.symlink_metadata().is_ok() && !is_our_binary(&dest) && !force {
+        return Err(format!(
+            "{} already exists and is not this program (run `todo setup --force` to replace it)",
+            dest.display()
+        ));
     }
     if let Some(dir) = dest.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -327,6 +390,21 @@ mod tests {
     fn multiple_blocks_are_all_removed() {
         let src = "a\n<!-- todo:rule -->\nb\n<!-- /todo:rule -->\nc\n<!-- todo:rule -->\nd\n<!-- /todo:rule -->\n";
         assert_eq!(strip_rule(src), "a\nc");
+    }
+
+    #[test]
+    fn marker_balance_is_checked() {
+        assert!(check_markers("a\n").is_ok());
+        assert!(check_markers("<!-- todo:rule -->\nx\n<!-- /todo:rule -->\n").is_ok());
+        assert!(check_markers("<!-- todo:rule -->\nnotes\n").is_err());
+        assert!(check_markers("<!-- /todo:rule -->\n").is_err());
+        assert!(
+            check_markers("<!-- todo:rule -->\n<!-- todo:rule -->\nx\n<!-- /todo:rule -->\n")
+                .is_err()
+        );
+        // a malformed file is never rewritten into a valid-looking one that swallows notes
+        let malformed = "notes\n<!-- todo:rule -->\nmore notes\n";
+        assert!(check_markers(malformed).is_err());
     }
 
     #[test]

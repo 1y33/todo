@@ -10,6 +10,11 @@ use std::process::ExitCode;
 use store::{Item, Store};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const REPO: &str = "github.com/1y33/todo";
+
+fn version_line() -> String {
+    format!("todo {VERSION} ({REPO})\n")
+}
 
 const HELP: &str = "\
 todo — fast, nested to-do lists in plain text, shared with your agents
@@ -29,7 +34,7 @@ usage: todo [-p <folder>] [command]
   todo path                      show the project folder and list file
   todo rule                      print the agents' to-do rule
   todo hook                      print the per-prompt reminder (for agent hooks)
-  todo setup [--off]             install/remove the rule, hook and ~/.local/bin/todo
+  todo setup [--off | --force]   install/remove the rule, hook and ~/.local/bin/todo
 
   -p <folder>                    pick a project (default: the git repo you are in)
 
@@ -68,14 +73,19 @@ fn emit(s: &str) -> io::Result<()> {
 
 fn run() -> Result<String, String> {
     let mut args: Vec<String> = env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    // --help before "--" prints help; after "--" it is literal text.
+    let stop = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    if args[..stop].iter().any(|a| a == "-h" || a == "--help") {
         return Ok(HELP.to_string());
     }
     if matches!(
         args.first().map(String::as_str),
         Some("-V") | Some("--version")
     ) {
-        return Ok(format!("todo {VERSION}\n"));
+        if args.len() != 1 {
+            return Err("usage: todo --version".into());
+        }
+        return Ok(version_line());
     }
     let mut project: Option<String> = None;
     if matches!(
@@ -115,7 +125,10 @@ fn run() -> Result<String, String> {
                 .unwrap_or_default())
         }
         "setup" | "install" => cmd_setup(rest),
-        "version" => Ok(format!("todo {VERSION}\n")),
+        "version" => {
+            no_args(rest, "todo version")?;
+            Ok(version_line())
+        }
         other => Err(format!("unknown command \"{other}\"; run `todo --help`")),
     }
 }
@@ -137,7 +150,8 @@ fn open(project: Option<&str>) -> Result<(Store, String), String> {
 fn next_value(rest: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
     *i += 1;
     match rest.get(*i) {
-        Some(v) if !v.is_empty() => Ok(v.clone()),
+        // A value starting with '-' is almost certainly the next flag.
+        Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v.clone()),
         _ => Err(format!("{flag} needs a value")),
     }
 }
@@ -259,6 +273,10 @@ fn cmd_add(project: Option<&str>, rest: &[String]) -> Result<String, String> {
     if text.is_empty() {
         return Err(USAGE.into());
     }
+    store::validate_text(&text, "item text")?;
+    if let Some(d) = &due {
+        store::validate_text(d, "--due value")?;
+    }
     let (store, folder) = open(project)?;
     store.update(&folder, |list| {
         let item = Item {
@@ -322,6 +340,7 @@ fn cmd_edit(project: Option<&str>, rest: &[String]) -> Result<String, String> {
     if new_text.is_empty() {
         return Err("usage: todo edit <n|text> <new text>".into());
     }
+    store::validate_text(&new_text, "item text")?;
     let (store, folder) = open(project)?;
     store.update(&folder, |list| {
         let path = store::locate(&list.items, key)?;
@@ -459,38 +478,61 @@ fn cmd_path(project: Option<&str>, rest: &[String]) -> Result<String, String> {
 }
 
 fn cmd_setup(rest: &[String]) -> Result<String, String> {
-    let off = match rest {
-        [] => false,
-        [a] if a == "--off" => true,
-        _ => return Err("usage: todo setup [--off]".into()),
+    let (off, force) = match rest {
+        [] => (false, false),
+        [a] if a == "--off" => (true, false),
+        [a] if a == "--force" => (false, true),
+        _ => return Err("usage: todo setup [--off | --force]".into()),
     };
+    let dest = agent::installed_binary();
+    let hook_cmd = agent::hook_command(&dest);
     let mut out = String::new();
     if off {
         let files = agent::write_rule(false)?;
         let _ = writeln!(out, "  rule: removed from {} file(s)", files.len());
-        match agent::claude_hook(false, "") {
-            Ok(true) => out.push_str("  Claude Code hook: removed\n"),
-            Ok(false) => {}
-            Err(e) => eprintln!("  Claude Code hook: {e}"),
+        if agent::claude_hook(false, &hook_cmd)? {
+            out.push_str("  Claude Code hook: removed\n");
         }
-        let dest = agent::installed_binary();
-        if dest.exists() || dest.symlink_metadata().is_ok() {
-            std::fs::remove_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-            let _ = writeln!(out, "  binary: removed {}", dest.display());
+        if dest.symlink_metadata().is_ok() {
+            if agent::is_our_binary(&dest) {
+                std::fs::remove_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+                let _ = writeln!(out, "  binary: removed {}", dest.display());
+            } else {
+                eprintln!(
+                    "  binary: left {} alone (it is not a todo binary)",
+                    dest.display()
+                );
+            }
         }
         return Ok(out);
     }
-    let dest = agent::install_self()?;
+    // Hook first: if jq is missing or settings are broken, nothing else changes.
+    let hook_added = agent::claude_hook(true, &hook_cmd)?;
+    let dest = match agent::install_self(force) {
+        Ok(d) => d,
+        Err(e) => {
+            if hook_added {
+                let _ = agent::claude_hook(false, &hook_cmd);
+            }
+            return Err(e);
+        }
+    };
+    let files = match agent::write_rule(true) {
+        Ok(f) => f,
+        Err(e) => {
+            if hook_added {
+                let _ = agent::claude_hook(false, &hook_cmd);
+            }
+            let _ = std::fs::remove_file(&dest);
+            return Err(e);
+        }
+    };
     let _ = writeln!(out, "  binary: {}", dest.display());
-    let files = agent::write_rule(true)?;
     for f in &files {
         let _ = writeln!(out, "  rule: {}", f.display());
     }
-    let hook_cmd = format!("{} hook", agent::shell_quote(&dest.to_string_lossy()));
-    match agent::claude_hook(true, &hook_cmd) {
-        Ok(true) => out.push_str("  Claude Code hook: registered (UserPromptSubmit)\n"),
-        Ok(false) => {}
-        Err(e) => eprintln!("  Claude Code hook: {e}"),
+    if hook_added {
+        out.push_str("  Claude Code hook: registered (UserPromptSubmit)\n");
     }
     Ok(out)
 }

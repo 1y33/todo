@@ -11,6 +11,14 @@ small Rust binary.
 2. [ ] ship it  (due 2026-01-10 15:00)
 ```
 
+## Showcase
+
+![todo showcase](assets/showcase.png)
+
+A [blood-lang.org](https://blood-lang.org)-style poster for the CLI. The plain
+ASCII version is in [`assets/showcase.txt`](assets/showcase.txt); the HTML source
+is `assets/showcase.html`.
+
 ## Install
 
 ```sh
@@ -30,6 +38,10 @@ Or just `cargo build --release && cargo test` for development; the binary is
    `~/.codex/AGENTS.md`, `~/.pi/agent/AGENTS.md`, `~/.kimi-code/AGENTS.md`
 3. registers a Claude Code `UserPromptSubmit` hook running `todo hook`
    (needs `jq`; other agents rely on the rule alone)
+
+`todo setup` replaces `~/.local/bin/todo` only if it is already a `todo`
+binary; a foreign file is refused unless you pass `todo setup --force`. If
+the hook cannot be registered nothing else is changed.
 
 ## How agents know to use it
 
@@ -86,25 +98,29 @@ the CLI keeps working.
 ## Tests
 
 ```sh
-cargo test          # 16 unit tests + 11 end-to-end tests, all in ~0.1s
+cargo test          # 26 unit tests + 19 end-to-end tests = 45, all in ~0.1s
 ```
 
 - **Unit tests** live beside the code (`src/store.rs`, `src/agent.rs`,
-  `src/main.rs`): nested parse/render round-trips, metadata handling,
-  reject-unknown-lines, number/text/ambiguous lookup, reparenting with sibling
-  index shifts and cycle rejection, clear semantics, CRLF and malformed-marker
-  handling, shell quoting, output rendering, path-aware `~`.
+  `src/main.rs`, `src/util.rs`): nested parse/render round-trips, trailing
+  metadata, overlapping delimiters (`<!-->`), strict indentation, invalid
+  metadata values, folder whitespace round-trip, text validation, deep
+  reparenting with index rebasing, cycle rejection, clear semantics, CRLF and
+  marker-balance handling, shell quoting, output rendering, path-aware `~`,
+  atomic-write permissions and temp cleanup.
 - **End-to-end tests** (`tests/e2e.rs`) spawn the real binary with isolated
   `HOME`/`XDG_DATA_HOME` sandboxes and cover: nested add → edit → move → done →
   undo → clear (checking the persisted Markdown), strict argument validation
-  leaving files byte-identical, corruption safety, git subdirs + linked
-  worktrees + `-p`, log gating of `todo hook`, `setup` / `setup --off`
-  idempotence (rules, binary, Claude hook), concurrent adds from 12 processes
-  (no lost items), and closed pipes exiting quietly.
+  leaving files byte-identical, flag values never consuming flags, literal
+  `--help` after `--`, corruption and malformed input safety, slug-colliding
+  folders, git subdirs + linked worktrees + `-p`, log gating of `todo hook`,
+  `setup` / `setup --off` idempotence, foreign binary/hook protection,
+  `--force`, missing-jq rollback, file permission preservation, concurrent
+  adds from 12 processes (no lost items), and closed pipes exiting quietly.
 
 ## Why it's fast
 
-- **Zero dependencies** — `std` only. Clean release build ~3.5s, binary ~480 KB.
+- **Zero dependencies** — `std` only. Clean release build ~4.5s, binary ~480 KB.
 - **No daemon, no index, no DB** — one tiny text file per project, atomic write
   (unique tmp + rename), output rendered into one string and written once.
 - **One `git` call per run** (`rev-parse --path-format=absolute --git-common-dir
@@ -123,15 +139,22 @@ cargo test          # 16 unit tests + 11 end-to-end tests, all in ~0.1s
 
 ## Safety details
 
-- Unknown lines or unreadable files are reported as errors, never silently
-  rewritten (so a hand-edited list can't be clobbered).
+- Unknown lines, bad indentation, invalid metadata values or unreadable files
+  are reported as errors and never rewritten (a hand-edited list can't be
+  clobbered); every save is checked to parse back identically first.
+- Item text and due values must be one line and free of `<!--` / `-->`, so
+  no input can turn into metadata or a second line later.
 - Duplicate item texts are rejected with their numbers instead of guessing;
   use the number.
-- Flags are validated strictly (`--due` twice, unknown flags, extra arguments
-  fail before touching the file).
-- `setup` only touches its own items: uninstall never creates files,
-  malformed rule markers are left untouched, writes are atomic, and the
-  installed binary is replaced by rename.
+- Flags are validated strictly (`--due` twice, unknown flags, extra arguments,
+  flag-looking values); `--help` only counts before `--`, and `version`
+  rejects extras.
+- Writes are atomic (`create_new` temp, original permissions preserved, rename)
+  and mutations are serialised with a per-project file lock.
+- `setup` owns only its own things: rule markers are checked for balance before
+  touching a file, only our exact hook command is added/removed, uninstall
+  never creates files, a foreign `~/.local/bin/todo` is refused (or kept on
+  uninstall), and failures roll back/keep the binary.
 
 ## License
 

@@ -1,0 +1,41 @@
+████████  ██████   ██████   ██████
+   ██    ██    ██  ██   ██  ██    ██
+   ██    ██    ██  ██   ██  ██    ██
+   ██    ██    ██  ██   ██  ██    ██
+   ██    ██    ██  ██   ██  ██    ██
+   ██     ██████   ██████   ██████
+
+a stupidly fast to-do list for building anything.
+nested sub-todos. zero dependencies. plain text. shared with agents.
+
+┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+│  stupidly fast   │  │      nested      │  │   agent-aware    │
+└──────────────────┘  └──────────────────┘  └──────────────────┘
+
+early pre-alpha. one binary, no dependencies. your lists are plain text.
+
+  2.7 ms            0              480 KB            27
+  per invocation    dependencies   single binary     tests
+
+agent   terminal
+───────────────────────────────────────────────────────────────────────
+$ git clone git@github.com:1y33/todo.git && ./todo/install.sh
+$ todo add "rework the todo app" && todo add "nested" -u 1
+
+┌─ session ───────────────────────────────────────────────────────────┐
+│ $ todo list                                                         │
+│ 1. [ ] rework the todo app                                          │
+│   1.1 [ ] nested sub-todos                                          │
+│     1.1.1 [ ] done items keep their time                            │
+│   1.2 [x] agent auto-injection  (done 2027-01-01 18:45)             │
+│   1.3 [ ] ship it  (due 2026-01-10 15:00)                           │
+│                                                                     │
+│ $ todo move 2 -u 1                                                  │
+│ Moved under 1: ship it                                              │
+│                                                                     │
+│ $ todo all                                                          │
+│ ~/workspace/todo                                                    │
+│   1. [ ] make a cool ASCII showcase of the CLI                      │
+└─────────────────────────────────────────────────────────────────────┘
+
+github.com/1y33/todo                                      MIT · Rust
