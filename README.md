@@ -15,9 +15,8 @@ small Rust binary.
 
 ![todo showcase](assets/showcase.png)
 
-A [blood-lang.org](https://blood-lang.org)-style poster for the CLI. The plain
-ASCII version is in [`assets/showcase.txt`](assets/showcase.txt); the HTML source
-is `assets/showcase.html`.
+A small blue-and-cream poster for the CLI. The plain ASCII version is in
+[`assets/showcase.txt`](assets/showcase.txt); the HTML source is `assets/showcase.html`.
 
 ## Install
 
